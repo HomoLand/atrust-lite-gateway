@@ -1,57 +1,48 @@
 # aTrust Lite Gateway
 
-> English version: [README.en.md](README.en.md)
+> 中文版: [README.zh-CN.md](README.zh-CN.md)
 
-aTrust Lite Gateway 是一个 SDK-only 的深信服 aTrust 轻量网关。它只对外提供一个稳定能力：VPN 隧道连接成功后，开放一个 SOCKS5 入口。
+SDK-only Sangfor aTrust gateway that exposes exactly one useful public surface:
+a SOCKS5 endpoint after the VPN tunnel is connected.
 
-这个项目刻意保持窄边界：不带 GUI、VNC/noVNC、浏览器自动化、邮箱验证码轮询、路由同步引擎、DNS facade 或 OpenClash 配置。这些都应该放在使用者自己的网络编排层。
+This project is intentionally small. It does not ship a GUI, VNC/noVNC,
+browser automation, mailbox polling, a route-sync engine, DNS facade rules, or
+OpenClash configuration. Those belong in the operator's own network layer.
 
-## 它解决什么
+## What It Does
 
-- 空闲时只保留 PID 1 和一个原生 C helper。
-- 只有显式发起连接时才启动 `aTrustCore`。
-- 通过“请求短信 -> 用户提交验证码”的显式流程处理短信 MFA。
-- SDK 登录成功并确认隧道后，才启动 `aTrustXtunnel` 和 `microsocks`。
-- host 侧 SOCKS gate 只在 connected 状态打开，其它状态 fail closed。
-- 断开连接或短信会话超时后，停止 tunnel/SOCKS 进程，回到低资源空闲态。
+- Keeps the container idle with only PID 1 and a native C helper.
+- Starts `aTrustCore` only when an operator requests a connection.
+- Handles SMS MFA through an explicit request/submit flow.
+- Starts `aTrustXtunnel` and `microsocks` only after SDK login succeeds.
+- Opens the host SOCKS gate only while connected, and fails closed otherwise.
+- Stops tunnel/SOCKS processes again on disconnect or SMS timeout.
 
-## 设计边界
+## Layout
 
-项目只负责 aTrust 到 SOCKS 的这一段：
+- `scripts/atrust-sdk-helper.c`: native helper around the aTrust SDK.
+- `scripts/atrust-lite-runtime.sh`: minimal PID 1 runtime.
+- `scripts/atrust-vpn-run.sh`: Docker runner for the gateway container.
+- `scripts/atrust-socks-gate-sync.sh`: host iptables gate for SOCKS exposure.
+- `scripts/*-atrust-lite*.ps1`: deploy, connect, SMS, disconnect, and live
+  validation commands from a Windows workstation.
+- `docs/design.md`: design notes, safety rules, and verification model.
 
-```text
-operator -> helper API -> aTrust SDK/Core/Xtunnel -> microsocks -> host SOCKS gate
-```
+## Requirements
 
-下游怎么使用这个 SOCKS，由使用者决定。比如：
+- A Linux gateway host with Docker, systemd, iptables, and `/dev/net/tun`.
+- A base image that contains a licensed aTrust installation and SDK library.
+  The scripts default to `hagb/docker-atrust:latest`.
+- Root or passwordless sudo on the gateway host for deployment and iptables
+  gate management.
+- PowerShell and OpenSSH on the operator workstation.
 
-- 路由器或代理系统可以把特定流量指向 SOCKS。
-- DNS、OpenClash、规则集、路由同步可以作为独立组件接入。
-- 运维面板可以通过 helper API 做状态展示和 connect/submit-sms/disconnect 操作。
+This repository does not redistribute Sangfor aTrust binaries, SDK libraries,
+licenses, credentials, or company-specific configuration.
 
-这些下游集成都不进入本仓库核心。
+## Quick Start
 
-## 仓库结构
-
-- `scripts/atrust-sdk-helper.c`：围绕 aTrust SDK 的原生 helper。
-- `scripts/atrust-lite-runtime.sh`：极简 PID 1 runtime。
-- `scripts/atrust-vpn-run.sh`：Docker 容器启动器。
-- `scripts/atrust-socks-gate-sync.sh`：host 侧 iptables SOCKS gate。
-- `scripts/*-atrust-lite*.ps1`：Windows 工作站上的部署、连接、短信、断开和 live check 脚本。
-- `docs/design.md`：设计说明、安全规则和验证模型。
-
-## 运行要求
-
-- 一台 Linux gateway host，具备 Docker、systemd、iptables 和 `/dev/net/tun`。
-- 一个包含授权 aTrust 安装和 SDK library 的基础镜像。脚本默认使用 `hagb/docker-atrust:latest`。
-- gateway host 上具备 root 或 passwordless sudo，用于部署和管理 iptables gate。
-- 操作工作站具备 PowerShell 和 OpenSSH。
-
-本仓库不分发深信服 aTrust 二进制、SDK library、许可证、凭据或任何公司专属配置。
-
-## 快速开始
-
-在工作站配置 SSH 目标：
+Configure host-side SSH variables on your workstation:
 
 ```powershell
 $env:ATRUST_LITE_HOST = "<gateway-host>"
@@ -59,20 +50,20 @@ $env:ATRUST_LITE_SSH_USER = "root"
 $env:ATRUST_LITE_SSH_IDENTITY = "<path-to-key>"
 ```
 
-部署 runtime：
+Deploy the runtime:
 
 ```powershell
 npm run deploy
 ```
 
-在 gateway host 上创建 root-only runtime env：
+Create the root-only gateway runtime env file, for example:
 
 ```bash
 sudo install -d -m 0700 /srv/atrust-vpn/root/.atrust-lite
 sudoedit /srv/atrust-vpn/root/.atrust-lite/helper.env
 ```
 
-最小 `helper.env` 示例：
+Minimum `helper.env` keys:
 
 ```dotenv
 ATRUST_SERVER=https://connect.example:443
@@ -81,62 +72,44 @@ ATRUST_PASSWORD=change-me
 ATRUST_HELPER_TOKEN=change-me
 ```
 
-请求短信验证码，再提交收到的验证码：
+Request SMS, then submit the received code:
 
 ```powershell
 npm run request-sms
 npm run submit-sms -- -SmsCode 123456
 ```
 
-验证 connected 状态：
+Validate connected state:
 
 ```powershell
 npm run live -- -Expect Connected
 ```
 
-断开连接：
+Disconnect:
 
 ```powershell
 npm run disconnect
 ```
 
-## 配置变量
+## Security Model
 
-工作站侧：
+- MFA is not bypassed or weakened.
+- OTP values are accepted only as explicit user input and are not stored.
+- SOCKS is not published by Docker; the host gate opens only after connected
+  state is verified.
+- `/status` must not wake the SDK or start aTrust processes while idle.
+- Operator-specific domains, routes, DNS rules, and credentials stay outside
+  the repository.
 
-- `ATRUST_LITE_HOST`：gateway SSH host。
-- `ATRUST_LITE_SSH_USER`：gateway SSH user。
-- `ATRUST_LITE_SSH_IDENTITY`：SSH private key path。
+## Validation
 
-gateway/container 侧：
-
-- `ATRUST_SERVER`：aTrust controller URL。
-- `ATRUST_USERNAME` / `ATRUST_PASSWORD`：aTrust 登录凭据，放在 root-only `helper.env`。
-- `ATRUST_DOMAIN`：可选，给裸用户名追加的登录域。
-- `ATRUST_HELPER_TOKEN`：helper API bearer token。
-- `ATRUST_PENDING_SMS_TTL_SECONDS`：短信会话 TTL。
-- `ATRUST_BOOTSTRAP_DNS_PRIMARY` / `ATRUST_BOOTSTRAP_DNS_SECONDARY`：隧道建立前的 resolver。
-- `ATRUST_BOOTSTRAP_HOSTS`：可选 bootstrap hosts。
-
-脚本仍兼容 `HOMOSHELL_ATRUST_*` 工作站变量，方便从 HomoShell 集成迁移；新部署建议使用 `ATRUST_LITE_*`。
-
-## 安全模型
-
-- 不绕过、不削弱 MFA。
-- OTP 只作为用户显式输入，不持久化。
-- Docker 不直接 publish SOCKS；host gate 只在 verified connected 状态打开。
-- `/status` 在 idle 状态不会唤醒 SDK，也不会启动 aTrust 进程。
-- 公司域名、路由、DNS 规则、凭据、token 都留在运行环境，不进仓库。
-
-## 验证
-
-静态 invariant 测试：
+Static invariant test:
 
 ```powershell
 npm test
 ```
 
-live 检查：
+Live checks:
 
 ```powershell
 npm run live -- -Expect Idle
