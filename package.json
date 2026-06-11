@@ -1,0 +1,22 @@
+{
+  "name": "atrust-lite-gateway",
+  "version": "0.1.0",
+  "description": "SDK-only Sangfor aTrust gateway that exposes a SOCKS5 endpoint after tunnel connection.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "test": "powershell -ExecutionPolicy Bypass -File scripts/test-atrust-lite.ps1",
+    "deploy": "powershell -ExecutionPolicy Bypass -File scripts/deploy-atrust-lite.ps1",
+    "connect": "powershell -ExecutionPolicy Bypass -File scripts/connect-atrust-lite.ps1",
+    "disconnect": "powershell -ExecutionPolicy Bypass -File scripts/disconnect-atrust-lite.ps1",
+    "live": "powershell -ExecutionPolicy Bypass -File scripts/check-atrust-lite-live.ps1",
+    "request-sms": "powershell -ExecutionPolicy Bypass -File scripts/request-atrust-lite-sms.ps1",
+    "submit-sms": "powershell -ExecutionPolicy Bypass -File scripts/submit-atrust-lite-sms.ps1"
+  },
+  "files": [
+    "scripts",
+    "docs",
+    "README.md",
+    "LICENSE"
+  ]
+}

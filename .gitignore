@@ -1,0 +1,7 @@
+node_modules/
+dist/
+*.log
+*.tmp
+.env
+helper.env
+runtime.env
