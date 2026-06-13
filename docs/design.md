@@ -16,7 +16,8 @@ Provide a small, auditable workflow for a dedicated Linux gateway that can:
 3. accept a user-provided SMS code without storing or logging OTP values;
 4. start the tunnel and SOCKS proxy only after the SDK reports connected state;
 5. expose a SOCKS5 endpoint after the tunnel is ready;
-6. return to low-resource idle after disconnect or SMS timeout.
+6. converge stale externally-expired sessions back to a closed host gate;
+7. return to low-resource idle after disconnect or SMS timeout.
 
 The managed path does not use browser automation, mailbox polling, GUI
 automation, VNC, noVNC, Dante, a runtime package installer, or a second fallback
@@ -36,6 +37,13 @@ The helper owns aTrustCore, aTrustXtunnel, microsocks, SMS TTL, an optional
 connected-signal hook, and SOCKS gate state. PID 1 only supervises the helper
 with `wait -n`.
 
+A host-level `atrust-session-watchdog` process polls the helper `/status`
+endpoint, rewrites the host gate state to `open` only while the helper reports
+connected, and closes the gate plus asks the helper to disconnect when the
+session becomes stale. This handles server-side session expiry where the VPN
+controller logs the user out without the operator running a local disconnect
+command.
+
 ## Host SOCKS Gate
 
 The container publishes only the helper API port. Port 1080 is not published by
@@ -50,6 +58,11 @@ file and manages:
 The gate fails closed. A systemd path unit watches the state file and runs the
 sync service on changes. Operation scripts also run the sync command before
 asserting state so slow path-unit delivery does not cause false failures.
+
+The watchdog also runs the sync command during every connected observation. Its
+optional keepalive probes use the current gate `target` and `port` from
+`atrust-socks-gate-sync status`, so the gateway does not need to publish
+container SOCKS on host `127.0.0.1:1080`.
 
 ## Configuration
 
@@ -75,6 +88,16 @@ Gateway-side variables:
 - `ATRUST_BOOTSTRAP_HOSTS`: optional comma-separated hosts entries for bootstrap
   when public DNS is not enough.
 - `ATRUST_CONNECTED_SIGNAL_FILE`: optional file touched after SOCKS is ready.
+
+Gateway-side watchdog variables are stored in
+`/etc/atrust-vpn/session-watchdog.env`:
+
+- `ATRUST_WATCHDOG_INTERVAL_SECONDS`: helper status poll interval.
+- `ATRUST_KEEPALIVE_URLS`: optional comma-separated URLs to probe through the
+  SOCKS endpoint while connected.
+- `ATRUST_KEEPALIVE_INTERVAL_SECONDS`: interval between keepalive probe rounds.
+- `ATRUST_WATCHDOG_SOCKS_URL`: SOCKS endpoint for keepalive probes; defaults to
+  `auto`, which resolves the current host gate target dynamically.
 
 Credentials, helper tokens, router keys, OTP values, and deployment-only
 domains must stay in root-only runtime files, Kubernetes Secrets, or the
@@ -134,6 +157,11 @@ processes, SOCKS process state, and the host SOCKS gate. Routing, DNS facade,
 and OpenClash integration are downstream operator choices and are intentionally
 outside the core open-source gateway.
 
+For keepalive validation, configure only an operator-owned URL in
+`ATRUST_KEEPALIVE_URLS` and verify `journalctl -u atrust-session-watchdog`
+reports `keepalive ok`. Do not use private corporate domains in source or
+public documentation.
+
 ## Safety Rules
 
 - Do not bypass, disable, or weaken MFA.
@@ -154,5 +182,7 @@ The implementation is complete when:
   are covered by scripts or tests;
 - connected validation proves helper status, tunnel device, SOCKS process, and
   host gate state;
+- the host watchdog keeps the gate converged and can optionally prove a
+  keepalive URL through SOCKS without hard-coded domains;
 - source-controlled files contain no credentials, OTPs, operator-specific IPs,
   internal domains, or page probe URLs.

@@ -13,6 +13,8 @@ aTrust Lite Gateway 是一个 SDK-only 的深信服 aTrust 轻量网关。它只
 - 通过“请求短信 -> 用户提交验证码”的显式流程处理短信 MFA。
 - SDK 登录成功并确认隧道后，才启动 `aTrustXtunnel` 和 `microsocks`。
 - host 侧 SOCKS gate 只在 connected 状态打开，其它状态 fail closed。
+- host 侧 watchdog 持续收敛 gate 状态，并可按配置通过已连接的 SOCKS
+  endpoint 做 keepalive 探针。
 - 断开连接或短信会话超时后，停止 tunnel/SOCKS 进程，回到低资源空闲态。
 
 ## 设计边界
@@ -37,6 +39,7 @@ operator -> helper API -> aTrust SDK/Core/Xtunnel -> microsocks -> host SOCKS ga
 - `scripts/atrust-lite-runtime.sh`：极简 PID 1 runtime。
 - `scripts/atrust-vpn-run.sh`：Docker 容器启动器。
 - `scripts/atrust-socks-gate-sync.sh`：host 侧 iptables SOCKS gate。
+- `scripts/atrust-session-watchdog.py`：host 侧状态 watchdog 和可选 keepalive runner。
 - `scripts/*-atrust-lite*.ps1`：Windows 工作站上的部署、连接、短信、断开和 live check 脚本。
 - `docs/design.md`：设计说明、安全规则和验证模型。
 
@@ -80,6 +83,17 @@ ATRUST_USERNAME=alice
 ATRUST_PASSWORD=change-me
 ATRUST_HELPER_TOKEN=change-me
 ```
+
+可选 keepalive 探针配置在 gateway host 的
+`/etc/atrust-vpn/session-watchdog.env`：
+
+```dotenv
+ATRUST_KEEPALIVE_URLS=
+ATRUST_KEEPALIVE_INTERVAL_SECONDS=300
+```
+
+除非已经验证过安全、稳定、属于使用方自己的 endpoint，否则保持
+`ATRUST_KEEPALIVE_URLS` 为空。
 
 请求短信验证码，再提交收到的验证码：
 
@@ -125,6 +139,7 @@ gateway/container 侧：
 - 不绕过、不削弱 MFA。
 - OTP 只作为用户显式输入，不持久化。
 - Docker 不直接 publish SOCKS；host gate 只在 verified connected 状态打开。
+- watchdog 会在外部 session 过期后收口 stale 状态，避免留下半开的 SOCKS gate。
 - `/status` 在 idle 状态不会唤醒 SDK，也不会启动 aTrust 进程。
 - 公司域名、路由、DNS 规则、凭据、token 都留在运行环境，不进仓库。
 

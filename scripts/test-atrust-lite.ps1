@@ -45,6 +45,7 @@ $helper = Read-RepoText "scripts\atrust-sdk-helper.c"
 $deploy = Read-RepoText "scripts\deploy-atrust-lite.ps1"
 $vpnRun = Read-RepoText "scripts\atrust-vpn-run.sh"
 $socksGateSync = Read-RepoText "scripts\atrust-socks-gate-sync.sh"
+$sessionWatchdog = Read-RepoText "scripts\atrust-session-watchdog.py"
 $liveCheck = Read-RepoText "scripts\check-atrust-lite-live.ps1"
 $connectLite = Read-RepoText "scripts\connect-atrust-lite.ps1"
 $disconnect = Read-RepoText "scripts\disconnect-atrust-lite.ps1"
@@ -142,6 +143,12 @@ Assert-Contains $deploy '/work/microsocks.new' `
   "deploy must stage microsocks before replacing the live binary"
 Assert-Contains $deploy 'atrust-socks-gate-sync.sh' `
   "deploy must copy the host SOCKS gate sync script"
+Assert-Contains $deploy 'atrust-session-watchdog.py' `
+  "deploy must copy the host session watchdog script"
+Assert-Contains $deploy 'atrust-session-watchdog.service' `
+  "deploy must install the host session watchdog service"
+Assert-Contains $deploy 'session-watchdog.env' `
+  "deploy must use a separate non-secret watchdog env file"
 Assert-NotContains $deploy 'atrust-openclash-route-sync.py' `
   "core aTrust lite deploy must not install OpenClash route-sync code"
 Assert-NotContains $deploy 'atrust-dns-proxy.py' `
@@ -200,6 +207,29 @@ Assert-Contains $socksGateSync '*) state="closed"' `
   "host SOCKS gate must fail closed for unknown state"
 Assert-Contains $socksGateSync 'echo "state=${state} rule=' `
   "host SOCKS gate status must expose state and rule"
+
+Assert-Contains $sessionWatchdog 'helper_request("/status")' `
+  "session watchdog must observe helper status"
+Assert-Contains $sessionWatchdog 'close_stale_session' `
+  "session watchdog must fail closed when the SDK reports disconnected"
+Assert-Contains $sessionWatchdog 'helper_request("/disconnect", method="POST", body={})' `
+  "session watchdog must ask the helper to clean stale runtime processes"
+Assert-Contains $sessionWatchdog 'write_gate_state("closed")' `
+  "session watchdog must close the host SOCKS gate on stale state"
+Assert-Contains $sessionWatchdog 'write_gate_state("open")' `
+  "session watchdog must keep the host SOCKS gate open while connected"
+Assert-Contains $sessionWatchdog 'ATRUST_KEEPALIVE_URLS' `
+  "session watchdog must support configurable keepalive URLs"
+Assert-Contains $sessionWatchdog 'ATRUST_WATCHDOG_SOCKS_URL", "auto"' `
+  "session watchdog must default to the dynamic host SOCKS gate target"
+Assert-Contains $sessionWatchdog 'resolve_socks_endpoint' `
+  "session watchdog must resolve the keepalive SOCKS endpoint at runtime"
+Assert-Contains $sessionWatchdog 'parse_status_fields' `
+  "session watchdog must parse host SOCKS gate status"
+Assert-Contains $sessionWatchdog 'curl' `
+  "session watchdog must use the resolved SOCKS endpoint for optional keepalive probes"
+Assert-NotContains $sessionWatchdog 'operator.example.internal' `
+  "session watchdog must not hard-code operator-specific keepalive URLs"
 
 Assert-Contains $liveCheck '[ValidateSet("Any", "Idle", "PendingSms", "Connected")]' `
   "live check must support explicit runtime state expectations"

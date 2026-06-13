@@ -16,6 +16,8 @@ OpenClash configuration. Those belong in the operator's own network layer.
 - Handles SMS MFA through an explicit request/submit flow.
 - Starts `aTrustXtunnel` and `microsocks` only after SDK login succeeds.
 - Opens the host SOCKS gate only while connected, and fails closed otherwise.
+- Runs a host watchdog that keeps gate state converged and can run optional
+  keepalive probes through the connected SOCKS endpoint.
 - Stops tunnel/SOCKS processes again on disconnect or SMS timeout.
 
 ## Layout
@@ -24,6 +26,8 @@ OpenClash configuration. Those belong in the operator's own network layer.
 - `scripts/atrust-lite-runtime.sh`: minimal PID 1 runtime.
 - `scripts/atrust-vpn-run.sh`: Docker runner for the gateway container.
 - `scripts/atrust-socks-gate-sync.sh`: host iptables gate for SOCKS exposure.
+- `scripts/atrust-session-watchdog.py`: host state watchdog and optional
+  keepalive runner.
 - `scripts/*-atrust-lite*.ps1`: deploy, connect, SMS, disconnect, and live
   validation commands from a Windows workstation.
 - `docs/design.md`: design notes, safety rules, and verification model.
@@ -72,6 +76,17 @@ ATRUST_PASSWORD=change-me
 ATRUST_HELPER_TOKEN=change-me
 ```
 
+Optional host-side keepalive probes live in
+`/etc/atrust-vpn/session-watchdog.env`:
+
+```dotenv
+ATRUST_KEEPALIVE_URLS=
+ATRUST_KEEPALIVE_INTERVAL_SECONDS=300
+```
+
+Leave `ATRUST_KEEPALIVE_URLS` empty unless you have validated a safe
+operator-owned endpoint.
+
 Request SMS, then submit the received code:
 
 ```powershell
@@ -97,6 +112,8 @@ npm run disconnect
 - OTP values are accepted only as explicit user input and are not stored.
 - SOCKS is not published by Docker; the host gate opens only after connected
   state is verified.
+- The watchdog closes stale externally-expired sessions instead of leaving a
+  half-open SOCKS gate.
 - `/status` must not wake the SDK or start aTrust processes while idle.
 - Operator-specific domains, routes, DNS rules, and credentials stay outside
   the repository.
