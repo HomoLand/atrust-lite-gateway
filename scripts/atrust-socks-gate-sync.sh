@@ -1,8 +1,17 @@
 #!/bin/bash
 set -euo pipefail
 
+GATE_ENV_FILE="${ATRUST_SOCKS_GATE_ENV_FILE:-/etc/atrust-vpn/gate.env}"
+if [[ -f "${GATE_ENV_FILE}" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "${GATE_ENV_FILE}"
+  set +a
+fi
+
 STATE_FILE="${ATRUST_SOCKS_GATE_STATE_FILE:-/srv/atrust-vpn/root/.atrust-lite/socks-gate.state}"
 PORT="${ATRUST_SOCKS_GATE_PORT:-1080}"
+MODE="${ATRUST_SOCKS_GATE_MODE:-docker}"
 CONTAINER="${ATRUST_CONTAINER_NAME:-atrust-vpn}"
 INPUT_CHAIN="${ATRUST_SOCKS_GATE_INPUT_CHAIN:-INPUT}"
 DOCKER_USER_CHAIN="${ATRUST_SOCKS_GATE_DOCKER_USER_CHAIN:-DOCKER-USER}"
@@ -111,8 +120,27 @@ status() {
   filter_jump_present && jump_rule="present"
   [[ "${input_rule}" == "present" ]] && rule="present"
 
-  echo "state=${state} rule=${rule} input=${input_rule} nat=${nat_rule} forward=${forward_rule} jump=${jump_rule} port=${PORT} target=${target_ip:-none}"
+  echo "mode=${MODE} state=${state} rule=${rule} input=${input_rule} nat=${nat_rule} forward=${forward_rule} jump=${jump_rule} port=${PORT} target=${target_ip:-none}"
 }
+
+if [[ "${MODE}" == "host" ]]; then
+  iptables -t nat -F "${NAT_CHAIN}" >/dev/null 2>&1 || true
+  iptables -F "${FILTER_CHAIN}" >/dev/null 2>&1 || true
+
+  if [[ "${1:-apply}" == "status" ]]; then
+    status
+    exit 0
+  fi
+
+  if [[ "${state}" == "open" ]]; then
+    remove_input_reject
+  else
+    ensure_input_reject
+  fi
+
+  "$0" status
+  exit 0
+fi
 
 ensure_chains
 
@@ -127,7 +155,7 @@ iptables -F "${FILTER_CHAIN}"
 if [[ "${state}" == "open" ]]; then
   target_ip="$(container_ip)"
   if [[ -z "${target_ip}" ]]; then
-    echo "state=open rule=partial input=unknown nat=absent forward=absent jump=present port=${PORT} target=none"
+    echo "mode=${MODE} state=open rule=partial input=unknown nat=absent forward=absent jump=present port=${PORT} target=none"
     exit 1
   fi
   remove_input_reject

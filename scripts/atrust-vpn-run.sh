@@ -13,7 +13,7 @@ if [[ -f "${RUNTIME_ENV_FILE}" ]]; then
   set +a
 fi
 
-IMAGE="${ATRUST_IMAGE:-hagb/docker-atrust:latest}"
+IMAGE="${ATRUST_IMAGE:-atrust-lite-runtime:local}"
 CONTAINER_HELPER_ROOT="${ATRUST_CONTAINER_HELPER_ROOT:-/opt/atrust-lite}"
 ATRUST_FORCE_RECREATE="${ATRUST_FORCE_RECREATE:-0}"
 

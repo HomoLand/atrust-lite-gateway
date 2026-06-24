@@ -1,0 +1,245 @@
+#!/bin/bash
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  sudo install-host-native.sh --atrust-deb <aTrustInstaller.deb> --accept-upstream-license [options]
+  sudo install-host-native.sh --atrust-url <https-url> --accept-upstream-license [options]
+
+Options:
+  --host-root <dir>            Chroot runtime root. Default: /opt/atrust-lite-host-root.
+  --state-root <dir>           Persistent state root bind-mounted to /root. Default: /srv/atrust-vpn/root.
+  --sha256 <hex>               Expected upstream deb SHA-256.
+  --supervisor-bin <path>      Use an existing atrust-lite-supervisor binary.
+  --runtime-env <path>         Host runtime env file. Default: /etc/atrust-vpn/runtime.env.
+  --no-start                   Install units but do not start them.
+
+This installs only open aTrust Lite glue plus locally extracted licensed aTrust
+files. The repository does not distribute the extracted runtime.
+USAGE
+}
+
+fail() {
+  echo "install-host-native: $*" >&2
+  exit 1
+}
+
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1 || fail "missing required command: $1"
+}
+
+[[ "${EUID}" -eq 0 ]] || fail "run as root, for example with sudo"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+HOST_ROOT="/opt/atrust-lite-host-root"
+STATE_ROOT="/srv/atrust-vpn/root"
+RUNTIME_ENV_FILE="/etc/atrust-vpn/runtime.env"
+ATRUST_DEB=""
+ATRUST_URL=""
+SHA256=""
+ACCEPT_ARGS=()
+SUPERVISOR_BIN=""
+START_UNITS=1
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --host-root)
+      [[ $# -ge 2 ]] || fail "--host-root requires a directory"
+      HOST_ROOT="$2"
+      shift 2
+      ;;
+    --state-root)
+      [[ $# -ge 2 ]] || fail "--state-root requires a directory"
+      STATE_ROOT="$2"
+      shift 2
+      ;;
+    --runtime-env)
+      [[ $# -ge 2 ]] || fail "--runtime-env requires a path"
+      RUNTIME_ENV_FILE="$2"
+      shift 2
+      ;;
+    --atrust-deb)
+      [[ $# -ge 2 ]] || fail "--atrust-deb requires a path"
+      ATRUST_DEB="$2"
+      shift 2
+      ;;
+    --atrust-url)
+      [[ $# -ge 2 ]] || fail "--atrust-url requires a URL"
+      ATRUST_URL="$2"
+      shift 2
+      ;;
+    --sha256)
+      [[ $# -ge 2 ]] || fail "--sha256 requires a hex digest"
+      SHA256="$2"
+      shift 2
+      ;;
+    --accept-upstream-license)
+      ACCEPT_ARGS+=(--accept-upstream-license)
+      shift
+      ;;
+    --supervisor-bin)
+      [[ $# -ge 2 ]] || fail "--supervisor-bin requires a path"
+      SUPERVISOR_BIN="$2"
+      shift 2
+      ;;
+    --no-start)
+      START_UNITS=0
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      fail "unknown argument: $1"
+      ;;
+  esac
+done
+
+need_cmd install
+need_cmd ldd
+need_cmd readlink
+need_cmd systemctl
+
+init_args=(--output-root "${HOST_ROOT}")
+if [[ -n "${ATRUST_DEB}" ]]; then
+  init_args+=(--atrust-deb "${ATRUST_DEB}")
+fi
+if [[ -n "${ATRUST_URL}" ]]; then
+  init_args+=(--atrust-url "${ATRUST_URL}")
+fi
+if [[ -n "${SHA256}" ]]; then
+  init_args+=(--sha256 "${SHA256}")
+fi
+init_args+=("${ACCEPT_ARGS[@]}")
+
+systemctl stop atrust-lite-host.service >/dev/null 2>&1 || true
+bash "${SCRIPT_DIR}/init-atrust-runtime.sh" "${init_args[@]}"
+
+copy_dep_to_root() {
+  local dep="$1"
+  [[ -n "${dep}" && -e "${dep}" ]] || return 0
+  install -d -m 0755 "${HOST_ROOT}$(dirname "${dep}")"
+  cp -a "${dep}" "${HOST_ROOT}${dep}"
+  if [[ -L "${dep}" ]]; then
+    local target
+    target="$(readlink -f "${dep}" 2>/dev/null || true)"
+    [[ -n "${target}" ]] && copy_dep_to_root "${target}"
+  fi
+}
+
+copy_elf_deps_to_root() {
+  local elf="$1"
+  ldd "${elf}" 2>/dev/null | awk '/=> \// { print $3 } /^\// { print $1 }' | sort -u | while IFS= read -r dep; do
+    copy_dep_to_root "${dep}"
+  done
+}
+
+install -d -m 0755 "${HOST_ROOT}/opt/atrust-lite"
+if [[ -n "${SUPERVISOR_BIN}" ]]; then
+  [[ -x "${SUPERVISOR_BIN}" ]] || fail "supervisor binary is not executable: ${SUPERVISOR_BIN}"
+  install -m 0755 "${SUPERVISOR_BIN}" "${HOST_ROOT}/opt/atrust-lite/atrust-lite-supervisor"
+else
+  if ! command -v rustc >/dev/null 2>&1; then
+    fail "rustc is required. Install the latest Rust toolchain with rustup, or pass --supervisor-bin."
+  fi
+  rustc --edition=2021 -C opt-level=z -C strip=symbols \
+    -o "${HOST_ROOT}/opt/atrust-lite/atrust-lite-supervisor" \
+    "${REPO_ROOT}/scripts/atrust-lite-supervisor.rs"
+fi
+copy_elf_deps_to_root "${HOST_ROOT}/opt/atrust-lite/atrust-lite-supervisor"
+
+install -m 0755 "${REPO_ROOT}/scripts/atrust-lite-host-run.sh" /usr/local/sbin/atrust-lite-host-run
+install -m 0755 "${REPO_ROOT}/scripts/atrust-socks-gate-sync.sh" /usr/local/sbin/atrust-socks-gate-sync
+
+install -d -m 0755 /etc/atrust-vpn
+if [[ ! -f "${RUNTIME_ENV_FILE}" ]]; then
+  cat >"${RUNTIME_ENV_FILE}" <<'EOF'
+# aTrust Lite runtime environment.
+# Keep credentials in /srv/atrust-vpn/root/.atrust-lite/helper.env, not here.
+#
+# Optional examples:
+# ATRUST_BOOTSTRAP_DNS_PRIMARY=223.5.5.5
+# ATRUST_BOOTSTRAP_DNS_SECONDARY=119.29.29.29
+# ATRUST_WATCHDOG_INTERVAL_SECONDS=30
+EOF
+  chmod 0644 "${RUNTIME_ENV_FILE}"
+fi
+
+cat >/etc/atrust-vpn/gate.env <<EOF
+ATRUST_SOCKS_GATE_MODE=host
+ATRUST_SOCKS_GATE_STATE_FILE=${STATE_ROOT}/.atrust-lite/socks-gate.state
+ATRUST_SOCKS_GATE_PORT=1080
+EOF
+chmod 0644 /etc/atrust-vpn/gate.env
+
+install -d -m 0700 "${STATE_ROOT}/.atrust-lite"
+if [[ ! -f "${STATE_ROOT}/.atrust-lite/helper.env" ]]; then
+  cat >"${STATE_ROOT}/.atrust-lite/helper.env" <<'EOF'
+# Fill this file on the gateway. It is read only by the local supervisor.
+ATRUST_SERVER=https://connect.example:443
+ATRUST_USERNAME=alice
+ATRUST_PASSWORD=change-me
+ATRUST_HELPER_TOKEN=change-me
+EOF
+  chmod 0600 "${STATE_ROOT}/.atrust-lite/helper.env"
+fi
+if [[ ! -f "${STATE_ROOT}/.atrust-lite/socks-gate.state" ]]; then
+  printf 'closed\n' >"${STATE_ROOT}/.atrust-lite/socks-gate.state"
+  chmod 0644 "${STATE_ROOT}/.atrust-lite/socks-gate.state"
+fi
+
+cat >/etc/systemd/system/atrust-lite-host.service <<EOF
+[Unit]
+Description=aTrust Lite Gateway host-native runtime
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-${RUNTIME_ENV_FILE}
+ExecStart=/usr/local/sbin/atrust-lite-host-run run
+ExecStopPost=/usr/local/sbin/atrust-lite-host-run umount
+Restart=always
+RestartSec=3
+KillMode=control-group
+TimeoutStopSec=20s
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat >/etc/systemd/system/atrust-socks-gate-sync.service <<'EOF'
+[Unit]
+Description=Synchronize aTrust SOCKS host gate
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/atrust-socks-gate-sync
+EOF
+
+cat >/etc/systemd/system/atrust-socks-gate-sync.path <<EOF
+[Unit]
+Description=Run aTrust SOCKS host gate when the supervisor changes state
+
+[Path]
+PathChanged=${STATE_ROOT}/.atrust-lite/socks-gate.state
+Unit=atrust-socks-gate-sync.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable atrust-lite-host.service atrust-socks-gate-sync.path >/dev/null
+
+if [[ "${START_UNITS}" == "1" ]]; then
+  systemctl restart atrust-socks-gate-sync.path
+  systemctl restart atrust-lite-host.service
+  systemctl start atrust-socks-gate-sync.service
+fi
+
+echo "installed host-native aTrust Lite runtime at ${HOST_ROOT}"

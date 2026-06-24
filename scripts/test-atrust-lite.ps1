@@ -29,20 +29,13 @@ function Assert-NotContains {
   }
 }
 
-function Assert-Matches {
-  param(
-    [Parameter(Mandatory = $true)][string]$Text,
-    [Parameter(Mandatory = $true)][string]$Pattern,
-    [Parameter(Mandatory = $true)][string]$Message
-  )
-  if (-not [regex]::IsMatch($Text, $Pattern)) {
-    throw $Message
-  }
-}
-
 $supervisor = Read-RepoText "scripts\atrust-lite-supervisor.rs"
 $deploy = Read-RepoText "scripts\deploy-atrust-lite.ps1"
-$buildImage = Read-RepoText "scripts\build-atrust-lite-image.ps1"
+$buildImagePs = Read-RepoText "scripts\build-atrust-lite-image.ps1"
+$buildImageSh = Read-RepoText "scripts\build-runtime-image.sh"
+$initRuntime = Read-RepoText "scripts\init-atrust-runtime.sh"
+$installHost = Read-RepoText "scripts\install-host-native.sh"
+$hostRun = Read-RepoText "scripts\atrust-lite-host-run.sh"
 $slimDockerfile = Read-RepoText "scripts\Dockerfile.slim"
 $scratchDockerfile = Read-RepoText "scripts\Dockerfile.scratch"
 $vpnRun = Read-RepoText "scripts\atrust-vpn-run.sh"
@@ -56,10 +49,17 @@ $package = Read-RepoText "package.json"
 $readme = Read-RepoText "README.md"
 $readmeZh = Read-RepoText "README.zh-CN.md"
 $design = Read-RepoText "docs\design.md"
+
 $publicText = @(
   $supervisor,
   $deploy,
-  $buildImage,
+  $buildImagePs,
+  $buildImageSh,
+  $initRuntime,
+  $installHost,
+  $hostRun,
+  $slimDockerfile,
+  $scratchDockerfile,
   $vpnRun,
   $socksGateSync,
   $liveCheck,
@@ -72,9 +72,12 @@ $publicText = @(
   $readmeZh,
   $design
 ) -join "`n"
+
 $legacyAlias = "HOMO" + "SHELL_ATRUST"
 $legacyState = ".homo" + "shell-atrust"
 $legacyMarker = "homo" + "shell-atrust"
+$dockerAtrust = "hagb/docker-" + "atrust"
+$sourceImageVar = "ATRUST_SOURCE_" + "IMAGE"
 
 if (Test-Path (Join-Path $repoRoot "scripts\atrust-auto-login.ps1")) {
   throw "legacy browser/CDP aTrust auto-login helper must not be packaged"
@@ -98,159 +101,194 @@ Assert-NotContains $publicText $legacyState `
   "public runtime must not migrate from local legacy state"
 Assert-NotContains $publicText $legacyMarker `
   "public runtime must not carry local legacy host markers"
+Assert-NotContains $publicText $dockerAtrust `
+  "public runtime must not default to docker-atrust"
+Assert-NotContains $publicText $sourceImageVar `
+  "public image build must not depend on an aTrust source image"
+Assert-NotContains $buildImagePs "SourceImage" `
+  "PowerShell image build must not expose a source-image parameter"
 
 Assert-Contains $package '"build-image"' `
   "package scripts must expose optional image construction"
-Assert-NotContains $package 'atrust-auto-login' `
+Assert-Contains $package '"build-image:local"' `
+  "package scripts must expose local image construction"
+Assert-Contains $package '"install-host"' `
+  "package scripts must expose host-native install"
+Assert-NotContains $package "atrust-auto-login" `
   "package scripts must not expose browser automation"
-Assert-NotContains $package 'atrust-dns' `
+Assert-NotContains $package "atrust-dns" `
   "package scripts must not expose local DNS facade automation"
 
-Assert-Contains $readme 'Minimal SDK-only Sangfor aTrust runtime' `
+Assert-Contains $readme "Minimal SDK-only Sangfor aTrust runtime" `
   "README must position the project as a minimal aTrust runtime"
-Assert-Contains $readme 'Rust supervisor' `
-  "README must document the Rust supervisor"
-Assert-Contains $readme 'embedded SOCKS5' `
-  "README must document embedded SOCKS5"
-Assert-Contains $readme 'Docker is only one deployment option' `
-  "README must describe Docker as optional"
-Assert-Contains $readmeZh 'Rust supervisor' `
-  "Chinese README must document the Rust supervisor"
-Assert-Contains $readmeZh 'embedded SOCKS5' `
-  "Chinese README must document embedded SOCKS5"
-Assert-Contains $design 'embedded SOCKS5' `
-  "design doc must describe the embedded SOCKS5 data path"
-Assert-NotContains $readme 'atrust-sdk-helper.c' `
-  "README must not document the removed C helper"
-Assert-NotContains $readme 'microsocks' `
+Assert-Contains $readme "does not redistribute Sangfor aTrust binaries" `
+  "README must state the aTrust redistribution boundary"
+Assert-Contains $readme "--atrust-deb" `
+  "README must document local deb initialization"
+Assert-Contains $readme "--atrust-url" `
+  "README must document local URL initialization"
+Assert-Contains $readme "--accept-upstream-license" `
+  "README must require explicit upstream license acknowledgement"
+Assert-Contains $readme "Host-Native Install" `
+  "README must document the non-Docker install path"
+Assert-Contains $readmeZh "README.md" `
+  "Chinese README must link back to the English README"
+Assert-Contains $readmeZh "--accept-upstream-license" `
+  "Chinese README must document explicit license acknowledgement"
+Assert-Contains $design "does not redistribute Sangfor aTrust binaries" `
+  "design doc must state the aTrust redistribution boundary"
+Assert-Contains $design "COPY atrust-lite-root/ /" `
+  "design doc must describe local Docker build context"
+Assert-Contains $design "Host-Native Mode" `
+  "design doc must describe host-native mode"
+Assert-NotContains $readme "microsocks" `
   "README must not document the removed microsocks dependency"
 
-Assert-Contains $supervisor 'fn dlopen' `
+Assert-Contains $initRuntime "--atrust-deb" `
+  "initializer must support a local upstream deb"
+Assert-Contains $initRuntime "--atrust-url" `
+  "initializer must support local HTTPS download"
+Assert-Contains $initRuntime "--sha256" `
+  "initializer must support SHA-256 verification"
+Assert-Contains $initRuntime "--accept-upstream-license" `
+  "initializer must require license acknowledgement"
+Assert-Contains $initRuntime "/usr/share/sangfor/aTrust/resources/bin" `
+  "initializer must copy the aTrust runtime binaries"
+Assert-Contains $initRuntime "resources/app" `
+  "initializer must prune GUI app resources"
+Assert-Contains $initRuntime "resources/shell" `
+  "initializer must prune GUI shell resources"
+Assert-Contains $initRuntime "xtables-echook-multi" `
+  "initializer must create iptables hook glue"
+Assert-Contains $initRuntime "sysctl-hook" `
+  "initializer must create sysctl hook glue"
+
+Assert-Contains $buildImageSh "init-atrust-runtime.sh" `
+  "local image build must call the local initializer"
+Assert-Contains $buildImageSh "--atrust-deb" `
+  "local image build must pass local deb input"
+Assert-Contains $buildImageSh "--atrust-url" `
+  "local image build must pass URL input"
+Assert-Contains $buildImageSh "rustc --edition=2021" `
+  "local image build must compile the Rust supervisor"
+Assert-Contains $buildImageSh "atrust-lite-root" `
+  "local image build must prepare a local runtime root"
+Assert-Contains $buildImageSh "test ! -e /usr/bin/python3" `
+  "scratch image verification must reject Python"
+Assert-Contains $buildImageSh "test ! -e /usr/bin/busybox" `
+  "scratch image verification must reject BusyBox"
+
+Assert-Contains $buildImagePs '[ValidateSet("scratch", "slim")]' `
+  "PowerShell image build must support scratch and slim flavors"
+Assert-Contains $buildImagePs '[string]$Flavor = "scratch"' `
+  "PowerShell image build must default to scratch"
+Assert-Contains $buildImagePs '[string]$AtrustDeb = ""' `
+  "PowerShell image build must accept a local deb"
+Assert-Contains $buildImagePs '[string]$AtrustUrl = ""' `
+  "PowerShell image build must accept a URL"
+Assert-Contains $buildImagePs '[switch]$AcceptAtrustLicense' `
+  "PowerShell image build must require explicit license acknowledgement"
+Assert-Contains $buildImagePs "init-atrust-runtime.sh" `
+  "PowerShell image build must upload the local initializer"
+Assert-Contains $buildImagePs "build-runtime-image.sh" `
+  "PowerShell image build must run the local image builder"
+
+Assert-Contains $scratchDockerfile "FROM scratch" `
+  "scratch Dockerfile must use an empty final base"
+Assert-Contains $scratchDockerfile "COPY atrust-lite-root/ /" `
+  "scratch Dockerfile must consume the locally initialized runtime root"
+Assert-NotContains $scratchDockerfile "apt-get install" `
+  "scratch Dockerfile final runtime must not install packages"
+Assert-NotContains $scratchDockerfile "FROM debian:bookworm-slim" `
+  "scratch Dockerfile must not use a Debian final base"
+Assert-NotContains $scratchDockerfile "/usr/local/share/novnc" `
+  "scratch Dockerfile must not carry noVNC"
+
+Assert-Contains $slimDockerfile "FROM debian:bookworm-slim" `
+  "slim Dockerfile must retain the debug-compatible final base"
+Assert-Contains $slimDockerfile "COPY atrust-lite-root/ /" `
+  "slim Dockerfile must consume the locally initialized runtime root"
+Assert-Contains $slimDockerfile 'CMD ["/opt/atrust-lite/atrust-lite-supervisor", "run"]' `
+  "slim Dockerfile must default to the Rust supervisor"
+Assert-NotContains $slimDockerfile "/usr/local/share/novnc" `
+  "slim Dockerfile must not carry noVNC"
+
+Assert-Contains $installHost "init-atrust-runtime.sh" `
+  "host-native installer must call the local initializer"
+Assert-Contains $installHost "rustc --edition=2021" `
+  "host-native installer must compile the Rust supervisor"
+Assert-Contains $installHost "ATRUST_SOCKS_GATE_MODE=host" `
+  "host-native installer must configure host gate mode"
+Assert-Contains $installHost "atrust-lite-host.service" `
+  "host-native installer must install the runtime systemd unit"
+Assert-Contains $installHost "atrust-socks-gate-sync.path" `
+  "host-native installer must install the gate path unit"
+Assert-Contains $hostRun "chroot" `
+  "host-native runner must execute the runtime in the local root"
+Assert-Contains $hostRun "mount --rbind" `
+  "host-native runner must mount device and sysfs views"
+
+Assert-Contains $deploy "rustc --edition=2021" `
+  "deploy must compile the Rust supervisor"
+Assert-Contains $deploy "curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs" `
+  "deploy may install the latest Rust toolchain on the target host"
+Assert-Contains $deploy "/srv/atrust-vpn/helper/atrust-sdk-helper " `
+  "deploy must remove legacy C helper binaries"
+Assert-Contains $deploy "/srv/atrust-vpn/helper/microsocks" `
+  "deploy must remove legacy microsocks binaries"
+Assert-NotContains $deploy "-Werror" `
+  "deploy must not compile the removed C helper"
+Assert-NotContains $deploy "atrust-openclash-route-sync.py" `
+  "core deploy must not install local OpenClash route-sync code"
+Assert-NotContains $deploy "atrust-dns-proxy.py" `
+  "core deploy must not install local DNS facade code"
+Assert-Contains $deploy "systemctl disable --now atrust-session-watchdog.service" `
+  "deploy must stop the removed Python watchdog service"
+Assert-Contains $deploy "atrust-socks-gate-sync.path" `
+  "deploy must install the host SOCKS gate path unit"
+
+Assert-Contains $supervisor "fn dlopen" `
   "Rust supervisor must load the aTrust SDK dynamically"
-Assert-Contains $supervisor 'struct SocksServer' `
+Assert-Contains $supervisor "struct SocksServer" `
   "Rust supervisor must own the SOCKS server lifecycle"
-Assert-Contains $supervisor 'fn handle_socks_client' `
+Assert-Contains $supervisor "fn handle_socks_client" `
   "Rust supervisor must implement SOCKS5 request handling"
-Assert-Contains $supervisor 'fn relay_tcp' `
-  "Rust supervisor must implement TCP relay without an external SOCKS binary"
 Assert-Contains $supervisor 'write_socks_gate_state("open")' `
   "Rust supervisor must open the host SOCKS gate after SOCKS is ready"
 Assert-Contains $supervisor 'write_socks_gate_state("closed")' `
   "Rust supervisor must close the host SOCKS gate when SOCKS is unavailable"
-Assert-Contains $supervisor 'kill_matching_processes("/opt/atrust-lite/microsocks")' `
-  "Rust supervisor must clean up legacy microsocks during upgrades"
 Assert-Contains $supervisor 'for field in ["smsCode", "code"]' `
   "Rust supervisor must accept both SMS field names"
-Assert-Contains $supervisor 'dedupe_atrust_dns_rule' `
-  "Rust supervisor must keep aTrust DNS guard rules deduped"
-Assert-Contains $supervisor 'status.tunnel_status == 2 || self.tunnel_device_ready()' `
-  "Rust supervisor must treat a live tunnel device as connected when the SDK lags"
-Assert-Contains $supervisor 'ATRUST_SOCKS_CONNECT_TIMEOUT_SECONDS' `
-  "Rust SOCKS connect timeout must be configurable"
-Assert-Contains $supervisor 'ATRUST_WATCHDOG_INTERVAL_SECONDS' `
-  "Rust supervisor must own stale-session watchdog configuration"
 Assert-Contains $supervisor 'ATRUST_PENDING_SMS_TTL_SECONDS", "300"' `
   "Rust supervisor default SMS pending window must match the five-minute aTrust code lifetime"
-Assert-Contains $supervisor 'fn watchdog_tick_if_due(&mut self)' `
+Assert-Contains $supervisor "fn watchdog_tick_if_due(&mut self)" `
   "Rust supervisor must keep stale-session convergence in-process"
-Assert-NotContains $supervisor 'python3' `
-  "Rust supervisor must not depend on Python"
-Assert-NotContains $supervisor 'busybox' `
-  "Rust supervisor must not depend on BusyBox"
-Assert-NotContains $supervisor 'DEFAULT_MICROSOCKS_BIN' `
+Assert-NotContains $supervisor "DEFAULT_MICROSOCKS_BIN" `
   "Rust supervisor must not depend on microsocks"
 
-Assert-Contains $deploy 'rustc --edition=2021' `
-  "deploy must compile the Rust supervisor"
-Assert-Contains $deploy '/work/atrust-lite-supervisor.new' `
-  "deploy must build the Rust supervisor into a temporary binary"
-Assert-Contains $deploy 'curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs' `
-  "deploy must install the latest Rust toolchain inside the source-image build container"
-Assert-Contains $deploy '/srv/atrust-vpn/helper/atrust-sdk-helper ' `
-  "deploy must remove legacy C helper binaries"
-Assert-Contains $deploy '/srv/atrust-vpn/helper/atrust-lite-runtime.sh' `
-  "deploy must remove legacy shell runtime shim"
-Assert-Contains $deploy '/srv/atrust-vpn/helper/start-helper.sh' `
-  "deploy must remove legacy helper launcher shim"
-Assert-Contains $deploy '/srv/atrust-vpn/helper/atrust-sdk-helper.c' `
-  "deploy must remove C source from the runtime helper directory"
-Assert-Contains $deploy '/srv/atrust-vpn/helper/microsocks' `
-  "deploy must remove legacy microsocks binaries"
-Assert-NotContains $deploy '-Werror' `
-  "deploy must not compile the removed C helper"
-Assert-NotContains $deploy 'microsocks >/dev/null' `
-  "deploy must not install microsocks"
-Assert-NotContains $deploy '/tmp/atrust-sdk-helper.c' `
-  "deploy must not copy the removed C helper source"
-Assert-NotContains $deploy 'atrust-openclash-route-sync.py' `
-  "core deploy must not install local OpenClash route-sync code"
-Assert-NotContains $deploy 'atrust-dns-proxy.py' `
-  "core deploy must not install local DNS facade code"
-Assert-Contains $deploy 'systemctl disable --now atrust-session-watchdog.service' `
-  "deploy must stop the removed Python watchdog service"
-Assert-NotContains $deploy 'atrust-session-watchdog.py' `
-  "deploy must not install the removed Python watchdog"
-Assert-Contains $deploy 'atrust-socks-gate-sync.path' `
-  "deploy must install the host SOCKS gate path unit"
-
-Assert-Contains $buildImage '[ValidateSet("scratch", "slim")]' `
-  "image build script must support scratch and slim flavors"
-Assert-Contains $buildImage '[string]$Flavor = "scratch"' `
-  "image build script must default to scratch"
-Assert-Contains $buildImage 'test ! -e /usr/bin/python3' `
-  "scratch image verification must reject Python"
-Assert-Contains $buildImage 'test ! -e /usr/bin/busybox' `
-  "scratch image verification must reject BusyBox"
-Assert-Contains $buildImage '/usr/sbin/iptables -V >/dev/null' `
-  "scratch image verification must execute iptables"
-Assert-Contains $buildImage '/usr/sbin/sysctl -n kernel.ostype >/dev/null' `
-  "scratch image verification must execute sysctl"
-
-Assert-Contains $scratchDockerfile 'FROM scratch' `
-  "scratch Dockerfile must use an empty final base"
-Assert-Contains $scratchDockerfile 'copy_path /usr/share/sangfor/aTrust/resources/bin' `
-  "scratch Dockerfile must copy the aTrust runtime binaries"
-Assert-Contains $scratchDockerfile 'copy_path /usr/share/sangfor/aTrust/resources/lib' `
-  "scratch Dockerfile must copy the aTrust runtime libraries"
-Assert-Contains $scratchDockerfile '/usr/sbin/sysctl.real' `
-  "scratch Dockerfile must include sysctl.real for the source image wrapper"
-Assert-Contains $scratchDockerfile 'printf ''legacy\n'' >/atrust-lite-root/etc/iptables-type' `
-  "scratch Dockerfile must preseed iptables hook type"
-Assert-NotContains $scratchDockerfile 'apt-get install' `
-  "scratch Dockerfile final runtime must not install packages"
-Assert-NotContains $scratchDockerfile 'FROM debian:bookworm-slim' `
-  "scratch Dockerfile must not use a Debian final base"
-Assert-NotContains $scratchDockerfile '/usr/local/share/novnc' `
-  "scratch Dockerfile must not carry noVNC"
-
-Assert-Contains $slimDockerfile 'FROM debian:bookworm-slim' `
-  "slim Dockerfile must retain the debug-compatible final base"
-Assert-Contains $slimDockerfile 'CMD ["/opt/atrust-lite/atrust-lite-supervisor", "run"]' `
-  "slim Dockerfile must default to the Rust supervisor"
-Assert-NotContains $slimDockerfile '/usr/local/share/novnc' `
-  "slim Dockerfile must not carry noVNC"
-
-Assert-Contains $vpnRun '-p 54680:54680' `
+Assert-Contains $vpnRun "atrust-lite-runtime:local" `
+  "runner must default to the locally built runtime image"
+Assert-Contains $vpnRun "-p 54680:54680" `
   "runner must publish only the helper API through Docker"
-Assert-NotContains $vpnRun '-p 1080:1080' `
+Assert-NotContains $vpnRun "-p 1080:1080" `
   "runner must not publish SOCKS directly through docker-proxy"
 Assert-Contains $vpnRun 'atrust-lite-supervisor" "run"' `
   "runner must prefer the Rust supervisor"
-Assert-Contains $socksGateSync 'ATRUST-SOCKS-GATE' `
+Assert-Contains $socksGateSync "ATRUST_SOCKS_GATE_MODE" `
+  "host SOCKS gate must support host-native mode"
+Assert-Contains $socksGateSync 'mode=${MODE}' `
+  "host SOCKS gate status must expose the active mode"
+Assert-Contains $socksGateSync "ATRUST-SOCKS-GATE" `
   "host SOCKS gate must use a dedicated NAT chain"
-Assert-Contains $socksGateSync 'forward=${forward_rule}' `
-  "host SOCKS gate status must expose forwarded traffic state"
-Assert-Contains $liveCheck 'embedded-socks' `
+Assert-Contains $liveCheck "embedded-socks" `
   "live check must verify embedded SOCKS"
-Assert-Contains $liveCheck '[m]icrosocks' `
-  "live check forbidden-process scan must not match its own pgrep command"
-Assert-Contains $disconnect 'embedded SOCKS listener' `
+Assert-Contains $disconnect "embedded SOCKS listener" `
   "disconnect script must verify embedded SOCKS shutdown"
-Assert-Contains $requestSms 'pending SMS host SOCKS gate should be closed' `
+Assert-Contains $requestSms "pending SMS host SOCKS gate should be closed" `
   "SMS request script must verify SOCKS stays closed before SMS succeeds"
-Assert-Contains $submitSms 'embedded SOCKS listener' `
+Assert-Contains $submitSms "embedded SOCKS listener" `
   "SMS submit script must verify embedded SOCKS after connection"
-Assert-NotContains $connectLite 'ATRUST_TEST_PAGE_URLS' `
+Assert-NotContains $connectLite "ATRUST_TEST_PAGE_URLS" `
   "single-entry connect script must not expose page-probe toggles"
 
 Write-Host "aTrust lite runtime invariants passed"

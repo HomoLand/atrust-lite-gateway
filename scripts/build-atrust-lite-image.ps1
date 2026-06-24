@@ -4,8 +4,12 @@ param(
   [string]$IdentityFile = "",
   [ValidateSet("scratch", "slim")]
   [string]$Flavor = "scratch",
-  [string]$SourceImage = "hagb/docker-atrust:latest",
+  [string]$AtrustDeb = "",
+  [string]$AtrustUrl = "",
+  [string]$Sha256 = "",
   [string]$TargetImage = "",
+  [string]$SupervisorBin = "",
+  [switch]$AcceptAtrustLicense,
   [switch]$NoVerify
 )
 
@@ -44,135 +48,100 @@ if ([string]::IsNullOrWhiteSpace($User)) {
 if ([string]::IsNullOrWhiteSpace($IdentityFile)) {
   $IdentityFile = First-NonEmpty @($env:ATRUST_LITE_SSH_IDENTITY)
 }
+if ([string]::IsNullOrWhiteSpace($TargetImage)) {
+  $TargetImage = "atrust-lite-runtime:local"
+}
+
+if (-not [string]::IsNullOrWhiteSpace($AtrustDeb) -and -not [string]::IsNullOrWhiteSpace($AtrustUrl)) {
+  throw "Use only one of -AtrustDeb or -AtrustUrl."
+}
+if ([string]::IsNullOrWhiteSpace($AtrustDeb) -and [string]::IsNullOrWhiteSpace($AtrustUrl)) {
+  throw "One of -AtrustDeb or -AtrustUrl is required. The aTrust deb is initialized on the target host."
+}
+if (-not $AcceptAtrustLicense) {
+  throw "Pass -AcceptAtrustLicense after confirming your aTrust license permits local extraction."
+}
 
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
-$dockerfileName = if ($Flavor -eq "scratch") { "Dockerfile.scratch" } else { "Dockerfile.slim" }
-$dockerfile = Join-Path $repoRoot "scripts\$dockerfileName"
-if ([string]::IsNullOrWhiteSpace($TargetImage)) {
-  $TargetImage = "atrust-lite-runtime:$Flavor"
-}
+$scriptDir = Join-Path $repoRoot "scripts"
 $remote = "$User@$HostName"
 $sshOptions = @("-o", "BatchMode=yes", "-o", "ConnectTimeout=10")
 if (-not [string]::IsNullOrWhiteSpace($IdentityFile)) {
   $sshOptions += @("-i", $IdentityFile, "-o", "IdentitiesOnly=yes")
 }
 
-$remoteDockerfile = "/tmp/atrust-lite-$Flavor-Dockerfile"
-& scp @sshOptions $dockerfile "${remote}:${remoteDockerfile}"
+$remoteBase = "/tmp/atrust-lite-build-$([Guid]::NewGuid().ToString('N'))"
+& ssh @sshOptions $remote "mkdir -p '$remoteBase/scripts'"
 if ($LASTEXITCODE -ne 0) {
-  throw "failed to copy $dockerfileName to $remote"
+  throw "failed to create remote build directory on $remote"
 }
 
-$sourceImageLiteral = ConvertTo-ShellLiteral $SourceImage
-$targetImageLiteral = ConvertTo-ShellLiteral $TargetImage
-$flavorLiteral = ConvertTo-ShellLiteral $Flavor
-$verify = if ($NoVerify) { "0" } else { "1" }
+$files = @(
+  "Dockerfile.scratch",
+  "Dockerfile.slim",
+  "init-atrust-runtime.sh",
+  "build-runtime-image.sh",
+  "atrust-lite-supervisor.rs"
+) | ForEach-Object { Join-Path $scriptDir $_ }
+& scp @sshOptions @files "${remote}:${remoteBase}/scripts/"
+if ($LASTEXITCODE -ne 0) {
+  throw "failed to copy build scripts to $remote"
+}
+
+$remoteDeb = ""
+if (-not [string]::IsNullOrWhiteSpace($AtrustDeb)) {
+  $resolvedDeb = Resolve-Path -LiteralPath $AtrustDeb
+  $remoteDeb = "$remoteBase/atrust-upstream.deb"
+  & scp @sshOptions $resolvedDeb "${remote}:${remoteDeb}"
+  if ($LASTEXITCODE -ne 0) {
+    throw "failed to copy aTrust deb to $remote"
+  }
+}
+
+$remoteSupervisor = ""
+if (-not [string]::IsNullOrWhiteSpace($SupervisorBin)) {
+  $resolvedSupervisor = Resolve-Path -LiteralPath $SupervisorBin
+  $remoteSupervisor = "$remoteBase/atrust-lite-supervisor"
+  & scp @sshOptions $resolvedSupervisor "${remote}:${remoteSupervisor}"
+  if ($LASTEXITCODE -ne 0) {
+    throw "failed to copy supervisor binary to $remote"
+  }
+}
+
+$argParts = @(
+  "--flavor", (ConvertTo-ShellLiteral $Flavor),
+  "--tag", (ConvertTo-ShellLiteral $TargetImage),
+  "--accept-upstream-license"
+)
+if (-not [string]::IsNullOrWhiteSpace($remoteDeb)) {
+  $argParts += @("--atrust-deb", (ConvertTo-ShellLiteral $remoteDeb))
+}
+if (-not [string]::IsNullOrWhiteSpace($AtrustUrl)) {
+  $argParts += @("--atrust-url", (ConvertTo-ShellLiteral $AtrustUrl))
+}
+if (-not [string]::IsNullOrWhiteSpace($Sha256)) {
+  $argParts += @("--sha256", (ConvertTo-ShellLiteral $Sha256))
+}
+if (-not [string]::IsNullOrWhiteSpace($remoteSupervisor)) {
+  $argParts += @("--supervisor-bin", (ConvertTo-ShellLiteral $remoteSupervisor))
+}
+if ($NoVerify) {
+  $argParts += "--no-verify"
+}
+$argString = $argParts -join " "
 
 $remoteScript = @"
 set -euo pipefail
-
-source_image=${sourceImageLiteral}
-target_image=${targetImageLiteral}
-flavor=${flavorLiteral}
-dockerfile=${remoteDockerfile}
-verify=${verify}
+cleanup_dir=$(ConvertTo-ShellLiteral $remoteBase)
+trap 'rm -rf "`$cleanup_dir"' EXIT
+cd "`$cleanup_dir"
+chmod +x scripts/init-atrust-runtime.sh scripts/build-runtime-image.sh
 
 if docker info >/dev/null 2>&1; then
-  docker_cmd=(docker)
+  bash scripts/build-runtime-image.sh $argString
 else
-  docker_cmd=(sudo -n docker)
+  sudo -n bash scripts/build-runtime-image.sh $argString
 fi
-
-"`${docker_cmd[@]}" build --pull=false \
-  --build-arg "ATRUST_SOURCE_IMAGE=`${source_image}" \
-  -t "`${target_image}" \
-  -f "`${dockerfile}" \
-  /tmp
-
-if [[ "`${verify}" == "1" ]]; then
-  if [[ "`${flavor}" == "scratch" ]]; then
-    "`${docker_cmd[@]}" run --rm --entrypoint /bin/sh "`${target_image}" -c '
-      set -eu
-      test -x /bin/sh
-      test -x /usr/bin/awk
-      test -x /usr/bin/basename
-      test -x /usr/bin/cat
-      test -x /usr/bin/chmod
-      test -x /usr/bin/cp
-      test -x /usr/bin/date
-      test -x /usr/bin/dirname
-      test -x /usr/bin/dpkg-query
-      test -x /usr/bin/env
-      test -x /usr/bin/expr
-      test -x /usr/bin/getent
-      test -x /usr/bin/grep
-      test -x /usr/bin/head
-      test -x /usr/bin/id
-      test -x /usr/bin/kill
-      test -x /usr/bin/ln
-      test -x /usr/bin/mkdir
-      test -x /usr/bin/mktemp
-      test -x /usr/bin/pkill
-      test -x /usr/bin/pgrep
-      test -x /usr/bin/ps
-      test -x /usr/bin/readlink
-      test -x /usr/bin/rm
-      test -x /usr/bin/sed
-      test -x /usr/bin/sleep
-      test -x /usr/bin/sort
-      test -x /usr/bin/stat
-      test -x /usr/bin/tail
-      test -x /usr/bin/touch
-      test -x /usr/bin/tr
-      test -x /usr/bin/true
-      test -x /usr/bin/uname
-      test -x /usr/bin/wc
-      test -x /usr/bin/xargs
-      test -x /usr/sbin/ip
-      test -x /usr/sbin/sysctl
-      test -x /usr/sbin/sysctl.real
-      test -x /usr/sbin/iptables
-      test -x /usr/sbin/ip6tables
-      test -x /usr/sbin/iptables-save
-      test -x /usr/sbin/iptables-restore
-      test -x /usr/local/bin/detect-iptables.sh
-      test -x /usr/local/bin/detect-route.sh
-      test "`$(cat /etc/iptables-type)" = legacy
-      /usr/sbin/iptables -V >/dev/null
-      /usr/sbin/ip6tables -V >/dev/null
-      /usr/sbin/sysctl -n kernel.ostype >/dev/null
-      test -e /lib64/ld-linux-x86-64.so.2
-      test -x /usr/share/sangfor/aTrust/resources/bin/aTrustAgent
-      test -x /usr/share/sangfor/aTrust/resources/bin/aTrustXtunnel-64
-      test -f /usr/share/sangfor/aTrust/resources/bin/libaTrustSDK.so
-      test -d /usr/share/sangfor/aTrust/resources/bin/plugins/aTrustCore
-      test ! -e /bin/bash
-      test ! -e /usr/bin/python3
-      test ! -e /usr/bin/busybox
-      test ! -e /usr/share/sangfor/aTrust/resources/app
-      test ! -e /usr/share/sangfor/aTrust/resources/shell
-      test ! -e /usr/local/share/novnc
-    '
-  else
-    "`${docker_cmd[@]}" run --rm --entrypoint /bin/bash "`${target_image}" -lc '
-      set -euo pipefail
-      test -x /usr/share/sangfor/aTrust/resources/bin/aTrustAgent
-      test -x /usr/share/sangfor/aTrust/resources/bin/aTrustXtunnel-64
-      test -f /usr/share/sangfor/aTrust/resources/bin/libaTrustSDK.so
-      test -d /usr/share/sangfor/aTrust/resources/bin/plugins/aTrustCore
-      test ! -e /usr/share/sangfor/aTrust/resources/app
-      test ! -e /usr/share/sangfor/aTrust/resources/shell
-      test ! -e /usr/local/share/novnc
-      ldd /usr/share/sangfor/aTrust/resources/bin/aTrustAgent > /tmp/atrust-lite-ldd
-      ldd /usr/share/sangfor/aTrust/resources/bin/aTrustXtunnel-64 >> /tmp/atrust-lite-ldd
-      ldd /usr/share/sangfor/aTrust/resources/bin/libaTrustSDK.so >> /tmp/atrust-lite-ldd
-      ldd /usr/share/sangfor/aTrust/resources/bin/plugins/aTrustCore/libaTrustCore.so >> /tmp/atrust-lite-ldd
-      ! grep -q "not found" /tmp/atrust-lite-ldd
-    '
-  fi
-fi
-
-"`${docker_cmd[@]}" image ls "`${target_image}" --format 'table {{.Repository}}\t{{.Tag}}\t{{.Size}}'
 "@
 
 $remoteScript | & ssh @sshOptions $remote "bash" "-s"

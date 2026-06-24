@@ -3,79 +3,89 @@
 > 中文版: [README.zh-CN.md](README.zh-CN.md)
 
 Minimal SDK-only Sangfor aTrust runtime. A Rust supervisor wraps the aTrust SDK
-login flow, starts the VPN tunnel on demand, and exposes an embedded SOCKS5
-listener only after the tunnel is connected.
+login flow, starts Core/Xtunnel on demand, and exposes an embedded SOCKS5
+listener only after the VPN tunnel is connected.
 
-## What Is Included
+This repository does not redistribute Sangfor aTrust binaries, SDK libraries,
+licenses, credentials, or prebuilt images containing them. Both supported setup
+paths initialize the aTrust runtime locally from a user-provided official
+`.deb` file or HTTPS download URL.
+
+## Included
 
 - `scripts/atrust-lite-supervisor.rs`: Rust supervisor, helper API, SMS flow,
-  aTrust Core/Xtunnel lifecycle, stale-session watchdog, and embedded SOCKS5
-  listener.
-- `scripts/Dockerfile.scratch`: optional minimal image recipe that keeps only
-  the runtime files needed by the supervisor.
-- `scripts/Dockerfile.slim`: optional Debian-based image recipe for debugging
-  and compatibility.
-- `scripts/atrust-vpn-run.sh`: optional Docker runner for the gateway runtime.
-- `scripts/atrust-socks-gate-sync.sh`: host-side SOCKS gate that fails closed.
-  Stale-session convergence is built into the Rust supervisor.
-- `scripts/*-atrust-lite*.ps1`: Windows-side deploy, connect, SMS, disconnect,
-  and live-check commands.
-- `docs/design.md`: lower-level design and verification notes.
+  aTrust Core/Xtunnel lifecycle, stale-session watchdog, and embedded SOCKS5.
+- `scripts/init-atrust-runtime.sh`: local-only initializer that extracts a
+  licensed upstream aTrust `.deb` into a minimal runtime root.
+- `scripts/build-runtime-image.sh`: local Docker image build wrapper.
+- `scripts/install-host-native.sh`: host-native installer without Docker.
+- `scripts/Dockerfile.scratch` and `scripts/Dockerfile.slim`: optional image
+  recipes that consume a locally generated `atrust-lite-root/`.
+- `scripts/atrust-vpn-run.sh`: optional Docker runtime launcher.
+- `scripts/atrust-socks-gate-sync.sh`: host-side fail-closed SOCKS gate.
+- `scripts/*-atrust-lite*.ps1`: Windows-side deploy, connect, SMS,
+  disconnect, image-build, and live-check commands.
+- `docs/design.md`: implementation notes and verification rules.
 
-The stable surface is small:
+Stable data path:
 
 ```text
 operator script -> Rust supervisor API -> aTrust SDK/Core/Xtunnel -> embedded SOCKS5
 ```
 
-Docker is only one deployment option. The project surface is the runtime,
-helper API, operation scripts, and SOCKS exposure control.
-
 ## Requirements
 
 - A Linux gateway host with systemd, iptables, and `/dev/net/tun`.
-- A licensed aTrust installation and SDK library available to the runtime.
-- Docker if you use the provided optional runner or slim image recipe.
-- Network access from the gateway to install the latest Rust toolchain in the
-  temporary source-image build container during deploy.
-- Root or passwordless sudo on the gateway host.
-- PowerShell and OpenSSH on the operator workstation.
+- Licensed access to the upstream Sangfor aTrust Linux `.deb`.
+- Rust `rustc` on the build/install host, unless you pass a prebuilt
+  `atrust-lite-supervisor` binary.
+- Docker only if you choose the image deployment path.
+- PowerShell and OpenSSH only if you use the Windows-side operator scripts.
 
-This repository does not redistribute Sangfor aTrust binaries, SDK libraries,
-licenses, credentials, or company-specific configuration.
+## Local Image Build
 
-## Quick Start
-
-Configure the gateway SSH target on your workstation:
-
-```powershell
-$env:ATRUST_LITE_HOST = "<gateway-host>"
-$env:ATRUST_LITE_SSH_USER = "root"
-$env:ATRUST_LITE_SSH_IDENTITY = "<path-to-key>"
-```
-
-Deploy the runtime:
-
-```powershell
-npm run deploy
-```
-
-Optional: build a minimal runtime image from an existing licensed aTrust image:
-
-```powershell
-npm run build-image -- -HostName <gateway-host> -User <ssh-user>
-```
-
-Use `-Flavor slim` if you want a Debian-based image for troubleshooting.
-
-When using Docker, `scripts/atrust-vpn-run.sh` reads `ATRUST_IMAGE`; the default
-remains `hagb/docker-atrust:latest` for compatibility.
-
-Create the root-only runtime env file on the gateway host:
+Build an image on a machine that is allowed to access the upstream aTrust
+package:
 
 ```bash
-sudo install -d -m 0700 /srv/atrust-vpn/root/.atrust-lite
+bash scripts/build-runtime-image.sh \
+  --atrust-deb ./aTrustInstaller_amd64.deb \
+  --sha256 <expected-sha256> \
+  --accept-upstream-license \
+  --tag atrust-lite-runtime:local
+```
+
+Equivalent URL-based initialization:
+
+```bash
+bash scripts/build-runtime-image.sh \
+  --atrust-url https://example.invalid/aTrustInstaller_amd64.deb \
+  --sha256 <expected-sha256> \
+  --accept-upstream-license
+```
+
+Run the local image:
+
+```bash
+sudo env ATRUST_IMAGE=atrust-lite-runtime:local bash scripts/atrust-vpn-run.sh
+```
+
+## Host-Native Install
+
+Install directly on the gateway without Docker:
+
+```bash
+sudo bash scripts/install-host-native.sh \
+  --atrust-deb ./aTrustInstaller_amd64.deb \
+  --sha256 <expected-sha256> \
+  --accept-upstream-license
+```
+
+Fill the root-only helper config on the gateway:
+
+```bash
 sudoedit /srv/atrust-vpn/root/.atrust-lite/helper.env
+sudo systemctl restart atrust-lite-host.service
 ```
 
 Minimum `helper.env`:
@@ -87,32 +97,32 @@ ATRUST_PASSWORD=change-me
 ATRUST_HELPER_TOKEN=change-me
 ```
 
-Request SMS, submit the received code, and validate the tunnel:
+## Operator Commands
+
+Configure the gateway SSH target on your workstation:
+
+```powershell
+$env:ATRUST_LITE_HOST = "<gateway-host>"
+$env:ATRUST_LITE_SSH_USER = "root"
+$env:ATRUST_LITE_SSH_IDENTITY = "<path-to-key>"
+```
+
+Request SMS, submit the received code, validate, and disconnect:
 
 ```powershell
 npm run request-sms
-npm run submit-sms -- -SmsCode 123456
+npm run submit-sms -- -SmsCode <sms-code>
 npm run live -- -Expect Connected
-```
-
-Disconnect:
-
-```powershell
 npm run disconnect
 ```
 
-## Commands
+Remote image build from Windows:
 
 ```powershell
-npm run deploy
-npm run build-image -- -HostName <gateway-host> -User <ssh-user>
-npm run connect
-npm run request-sms
-npm run submit-sms -- -SmsCode 123456
-npm run live -- -Expect Idle
-npm run live -- -Expect PendingSms
-npm run live -- -Expect Connected
-npm run disconnect
+npm run build-image -- -HostName <gateway-host> -User <ssh-user> `
+  -AtrustDeb .\aTrustInstaller_amd64.deb `
+  -Sha256 <expected-sha256> `
+  -AcceptAtrustLicense
 ```
 
 ## Security Notes
@@ -121,8 +131,8 @@ npm run disconnect
 - OTP values are accepted only as explicit user input and are not stored.
 - SOCKS is exposed only after connected state is verified.
 - `/status` must not wake the SDK or start aTrust processes while idle.
-- Credentials, tokens, internal domains, and operator-specific routing stay in
-  runtime configuration, not in the source tree.
+- Credentials, tokens, internal domains, and routing policy stay in local
+  runtime configuration.
 
 ## Validation
 

@@ -8,6 +8,8 @@
     "test": "powershell -ExecutionPolicy Bypass -File scripts/test-atrust-lite.ps1",
     "deploy": "powershell -ExecutionPolicy Bypass -File scripts/deploy-atrust-lite.ps1",
     "build-image": "powershell -ExecutionPolicy Bypass -File scripts/build-atrust-lite-image.ps1",
+    "build-image:local": "bash scripts/build-runtime-image.sh",
+    "install-host": "bash scripts/install-host-native.sh",
     "connect": "powershell -ExecutionPolicy Bypass -File scripts/connect-atrust-lite.ps1",
     "disconnect": "powershell -ExecutionPolicy Bypass -File scripts/disconnect-atrust-lite.ps1",
     "live": "powershell -ExecutionPolicy Bypass -File scripts/check-atrust-lite-live.ps1",
