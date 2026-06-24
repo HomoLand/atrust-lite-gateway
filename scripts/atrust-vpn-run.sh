@@ -2,11 +2,9 @@
 set -euo pipefail
 
 CONTAINER="${ATRUST_CONTAINER_NAME:-atrust-vpn}"
-IMAGE="${ATRUST_IMAGE:-hagb/docker-atrust:latest}"
 ROOT_DIR="${ATRUST_ROOT_DIR:-/srv/atrust-vpn/root}"
 HELPER_DIR="${ATRUST_HELPER_DIR:-/srv/atrust-vpn/helper}"
 RUNTIME_ENV_FILE="${ATRUST_RUNTIME_ENV_FILE:-/etc/atrust-vpn/runtime.env}"
-CONTAINER_HELPER_ROOT="${ATRUST_CONTAINER_HELPER_ROOT:-/opt/atrust-lite}"
 
 if [[ -f "${RUNTIME_ENV_FILE}" ]]; then
   set -a
@@ -15,6 +13,8 @@ if [[ -f "${RUNTIME_ENV_FILE}" ]]; then
   set +a
 fi
 
+IMAGE="${ATRUST_IMAGE:-hagb/docker-atrust:latest}"
+CONTAINER_HELPER_ROOT="${ATRUST_CONTAINER_HELPER_ROOT:-/opt/atrust-lite}"
 ATRUST_FORCE_RECREATE="${ATRUST_FORCE_RECREATE:-0}"
 
 mkdir -p "${ROOT_DIR}" "${HELPER_DIR}"
@@ -24,12 +24,22 @@ if [[ -f "${RUNTIME_ENV_FILE}" ]] && grep -Eq '^[[:space:]]*[A-Za-z_][A-Za-z0-9_
   docker_env_args+=(--env-file "${RUNTIME_ENV_FILE}")
 fi
 
+for env_name in ATRUST_BOOTSTRAP_HOSTS ATRUST_STATIC_HOSTS; do
+  if [[ -n "${!env_name:-}" ]]; then
+    docker_env_args+=(-e "${env_name}")
+  fi
+done
+
 container_exists() {
   docker inspect "${CONTAINER}" >/dev/null 2>&1
 }
 
 container_cmd() {
   docker inspect "${CONTAINER}" --format '{{json .Config.Cmd}}' 2>/dev/null || true
+}
+
+container_image() {
+  docker inspect "${CONTAINER}" --format '{{.Config.Image}}' 2>/dev/null || true
 }
 
 container_running() {
@@ -43,12 +53,31 @@ container_has_legacy_socks_port() {
 docker_ports=(
   -p 54680:54680
 )
-docker_cmd=("${CONTAINER_HELPER_ROOT}/atrust-lite-runtime.sh")
+if [[ -x "${HELPER_DIR}/atrust-lite-supervisor" ]]; then
+  docker_cmd=("${CONTAINER_HELPER_ROOT}/atrust-lite-supervisor" "run")
+else
+  echo "atrust-lite-supervisor is required in ${HELPER_DIR}" >&2
+  exit 127
+fi
 
-desired_cmd_json="$(printf '%s\n' "${docker_cmd[@]}" | python3 -c 'import json,sys; print(json.dumps([line.rstrip("\n") for line in sys.stdin if line.rstrip("\n")]))')"
+json_array_from_args() {
+  local item escaped out="["
+  for item in "$@"; do
+    escaped="${item//\\/\\\\}"
+    escaped="${escaped//\"/\\\"}"
+    if [[ "${out}" != "[" ]]; then
+      out+=","
+    fi
+    out+="\"${escaped}\""
+  done
+  out+="]"
+  printf '%s' "${out}"
+}
+
+desired_cmd_json="$(json_array_from_args "${docker_cmd[@]}")"
 
 if container_exists; then
-  if [[ "${ATRUST_FORCE_RECREATE}" == "1" ]] || [[ "$(container_cmd)" != "${desired_cmd_json}" ]] || container_has_legacy_socks_port; then
+  if [[ "${ATRUST_FORCE_RECREATE}" == "1" ]] || [[ "$(container_cmd)" != "${desired_cmd_json}" ]] || [[ "$(container_image)" != "${IMAGE}" ]] || container_has_legacy_socks_port; then
     docker rm -f "${CONTAINER}" >/dev/null
   elif ! container_running; then
     docker start "${CONTAINER}" >/dev/null

@@ -1,0 +1,191 @@
+ARG ATRUST_SOURCE_IMAGE=hagb/docker-atrust:latest
+FROM ${ATRUST_SOURCE_IMAGE} AS collector
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+RUN mkdir -p /atrust-lite-root && \
+    copy_path() { \
+      local src="$1"; \
+      local dst="$1"; \
+      [ -e "${src}" ] || return 0; \
+      case "${src}" in \
+        /lib/x86_64-linux-gnu/*) dst="/usr/lib/x86_64-linux-gnu/${src#/lib/x86_64-linux-gnu/}" ;; \
+        /lib64/*) dst="${src}" ;; \
+      esac; \
+      mkdir -p "/atrust-lite-root$(dirname "${dst}")"; \
+      cp -a "${src}" "/atrust-lite-root${dst}"; \
+      if [ -L "${src}" ]; then \
+        copy_path "$(readlink -f "${src}")"; \
+      fi; \
+    }; \
+    copy_elf_deps() { \
+      local elf="$1"; \
+      ldd "${elf}" 2>/dev/null | awk '/=> \// { print $3 } /^\// { print $1 }' | while IFS= read -r lib; do \
+        copy_path "${lib}"; \
+      done; \
+    }; \
+    copy_path /usr/share/sangfor/aTrust/resources/bin; \
+    copy_path /usr/share/sangfor/aTrust/resources/lib; \
+    copy_path /usr/local/bin/detect-iptables.sh; \
+    copy_path /usr/local/bin/detect-route.sh; \
+    copy_path /usr/local/lib/fake-getlogin.so; \
+    copy_path /usr/local/lib/fake-hwaddr.so; \
+    copy_path /usr/sbin/xtables-echook-multi; \
+    for bin in \
+      /bin/sh \
+      /usr/bin/awk \
+      /usr/bin/basename \
+      /usr/bin/cat \
+      /usr/bin/chmod \
+      /usr/bin/cp \
+      /usr/bin/date \
+      /usr/bin/dirname \
+      /usr/bin/dpkg-query \
+      /usr/bin/env \
+      /usr/bin/expr \
+      /usr/bin/getent \
+      /usr/bin/grep \
+      /usr/bin/head \
+      /usr/bin/hostname \
+      /usr/bin/id \
+      /usr/bin/kill \
+      /usr/bin/ln \
+      /usr/bin/mkdir \
+      /usr/bin/mktemp \
+      /usr/bin/pkill \
+      /usr/bin/pgrep \
+      /usr/bin/ps \
+      /usr/bin/readlink \
+      /usr/bin/rm \
+      /usr/bin/sed \
+      /usr/bin/sleep \
+      /usr/bin/sort \
+      /usr/bin/stat \
+      /usr/bin/tail \
+      /usr/bin/touch \
+      /usr/bin/tr \
+      /usr/bin/true \
+      /usr/bin/uname \
+      /usr/bin/wc \
+      /usr/bin/xargs \
+      /usr/sbin/ip \
+      /usr/sbin/sysctl \
+      /usr/sbin/sysctl.real \
+      /usr/sbin/iptables \
+      /usr/sbin/iptables-save \
+      /usr/sbin/iptables-restore \
+      /usr/sbin/xtables-legacy-multi \
+      /usr/sbin/xtables-nft-multi; do \
+      copy_path "${bin}"; \
+      copy_elf_deps "${bin}" || true; \
+    done; \
+    if [ -L /atrust-lite-root/bin/sh ]; then \
+      sh_target="$(readlink -f /bin/sh)"; \
+      rm -f /atrust-lite-root/bin/sh; \
+      cp -a "${sh_target}" /atrust-lite-root/bin/sh; \
+    fi; \
+    loader_target="$(readlink -f /lib64/ld-linux-x86-64.so.2 2>/dev/null || true)"; \
+    if [ -n "${loader_target}" ]; then \
+      mkdir -p /atrust-lite-root/lib64; \
+      cp -a "${loader_target}" /atrust-lite-root/lib64/ld-linux-x86-64.so.2; \
+    fi; \
+    if [ -x /atrust-lite-root/usr/bin/ip ]; then \
+      mkdir -p /atrust-lite-root/usr/sbin; \
+      ln -sf /usr/bin/ip /atrust-lite-root/usr/sbin/ip; \
+    fi; \
+    if [ -x /atrust-lite-root/usr/bin/cat ]; then \
+      mkdir -p /atrust-lite-root/bin; \
+      ln -sf /usr/bin/cat /atrust-lite-root/bin/cat; \
+    fi; \
+    if [ -L /atrust-lite-root/usr/bin/awk ]; then \
+      awk_target="$(readlink -f /usr/bin/awk)"; \
+      rm -f /atrust-lite-root/usr/bin/awk; \
+      cp -a "${awk_target}" /atrust-lite-root/usr/bin/awk; \
+    fi; \
+    mapfile -t elf_paths < <( \
+      find /usr/share/sangfor/aTrust/resources/bin /usr/share/sangfor/aTrust/resources/lib \
+        -type f \( -perm /111 -o -name '*.so' -o -name '*.so.*' \) -print \
+    ); \
+    for elf in "${elf_paths[@]}"; do \
+      copy_elf_deps "${elf}" || true; \
+    done; \
+    copy_path /etc/nsswitch.conf; \
+    copy_path /etc/ssl/certs; \
+    copy_path /usr/lib/x86_64-linux-gnu/gconv; \
+    copy_path /usr/lib/locale/C.utf8; \
+    mkdir -p /atrust-lite-root/etc /atrust-lite-root/var/lib/dbus /atrust-lite-root/home/sangfor /atrust-lite-root/run /atrust-lite-root/tmp; \
+    printf '0123456789abcdef0123456789abcdef\n' >/atrust-lite-root/etc/machine-id; \
+    cp /atrust-lite-root/etc/machine-id /atrust-lite-root/var/lib/dbus/machine-id; \
+    printf 'root:x:0:0:root:/root:/bin/sh\nsangfor:x:1234:1234:sangfor:/home/sangfor:/usr/sbin/nologin\n' >/atrust-lite-root/etc/passwd; \
+    printf 'root:x:0:\nsangfor:x:1234:\n' >/atrust-lite-root/etc/group; \
+    chown -R 1234:1234 /atrust-lite-root/home/sangfor; \
+    printf '%s\n' \
+      '#!/bin/sh' \
+      'if [ "$*" = "--no-legend list-sessions" ]; then' \
+      '  echo 10644 1234 sangfor seat0' \
+      '  exit 0' \
+      'fi' \
+      'if [ "$1" = show-session ]; then' \
+      '  cat <<SESSION' \
+      'Id=10644' \
+      'User=1234' \
+      'Name=sangfor' \
+      'Timestamp=Mon 2023-03-06 14:52:44 CST' \
+      'TimestampMonotonic=1097012996679' \
+      'VTNr=7' \
+      'Seat=seat0' \
+      'Display=:1' \
+      'Remote=no' \
+      'Service=sddm' \
+      'Desktop=KDE' \
+      'Scope=session-10644.scope' \
+      'Leader=2268286' \
+      'Audit=10644' \
+      'Type=x11' \
+      'Class=user' \
+      'Active=yes' \
+      'State=active' \
+      'IdleHint=no' \
+      'IdleSinceHint=0' \
+      'IdleSinceHintMonotonic=0' \
+      'LockedHint=no' \
+      'SESSION' \
+      '  exit 0' \
+      'fi' \
+      'exit 1' >/atrust-lite-root/usr/bin/loginctl; \
+    chmod 0755 /atrust-lite-root/usr/bin/loginctl; \
+    printf '%s\n' '#!/bin/sh' 'exit 0' >/atrust-lite-root/usr/bin/systemctl; \
+    chmod 0755 /atrust-lite-root/usr/bin/systemctl; \
+    printf 'legacy\n' >/atrust-lite-root/etc/iptables-type; \
+    for exec in /usr/sbin/iptables{-nft,-legacy,}{-save,-restore,}; do \
+      mkdir -p "/atrust-lite-root$(dirname "${exec}")"; \
+      ln -sf /usr/sbin/xtables-echook-multi "/atrust-lite-root${exec}"; \
+    done; \
+    for exec in /usr/sbin/ip6tables /usr/sbin/ip6tables-legacy /usr/sbin/ip6tables-save /usr/sbin/ip6tables-legacy-save /usr/sbin/ip6tables-restore /usr/sbin/ip6tables-legacy-restore; do \
+      mkdir -p "/atrust-lite-root$(dirname "${exec}")"; \
+      ln -sf /usr/sbin/xtables-legacy-multi "/atrust-lite-root${exec}"; \
+    done; \
+    for exec in /usr/sbin/ip6tables-nft /usr/sbin/ip6tables-nft-save /usr/sbin/ip6tables-nft-restore; do \
+      mkdir -p "/atrust-lite-root$(dirname "${exec}")"; \
+      ln -sf /usr/sbin/xtables-nft-multi "/atrust-lite-root${exec}"; \
+    done; \
+    find /atrust-lite-root/usr/share/sangfor/aTrust -type d -name app -prune -exec rm -rf {} +; \
+    find /atrust-lite-root/usr/share/sangfor/aTrust -type d -name shell -prune -exec rm -rf {} +; \
+    find /atrust-lite-root/usr/share/sangfor/aTrust -type d -name uem -prune -exec rm -rf {} +; \
+    rm -rf /atrust-lite-root/usr/share/sangfor/aTrust/locales \
+           /atrust-lite-root/usr/share/sangfor/aTrust/swiftshader \
+           /atrust-lite-root/usr/share/sangfor/aTrust/resources/app \
+           /atrust-lite-root/usr/share/sangfor/aTrust/resources/shell
+
+FROM scratch
+
+COPY --from=collector /atrust-lite-root/ /
+
+ENV SANGFOR_ROOT=/usr/share/sangfor
+ENV VPN_ROOT=/usr/share/sangfor/aTrust
+ENV VPN_RESOURCES=/usr/share/sangfor/aTrust/resources
+ENV VPN_BIN=/usr/share/sangfor/aTrust/resources/bin
+ENV LD_LIBRARY_PATH=/usr/share/sangfor/aTrust:/usr/share/sangfor/aTrust/resources/bin
+
+WORKDIR /usr/share/sangfor/aTrust/resources/bin
+CMD ["/opt/atrust-lite/atrust-lite-supervisor", "run"]

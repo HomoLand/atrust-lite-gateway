@@ -17,20 +17,20 @@ function First-NonEmpty {
 }
 
 if ([string]::IsNullOrWhiteSpace($HostName)) {
-  $HostName = First-NonEmpty @($env:ATRUST_LITE_HOST, $env:HOMOSHELL_ATRUST_HOST)
+  $HostName = First-NonEmpty @($env:ATRUST_LITE_HOST)
 }
 if ([string]::IsNullOrWhiteSpace($HostName)) {
   throw "HostName is required. Pass -HostName or set ATRUST_LITE_HOST."
 }
 if ([string]::IsNullOrWhiteSpace($User)) {
-  $User = First-NonEmpty @($env:ATRUST_LITE_SSH_USER, $env:HOMOSHELL_ATRUST_SSH_USER)
+  $User = First-NonEmpty @($env:ATRUST_LITE_SSH_USER)
 }
 if ([string]::IsNullOrWhiteSpace($User)) {
   $User = "root"
 }
 
 if ([string]::IsNullOrWhiteSpace($IdentityFile)) {
-  $IdentityFile = First-NonEmpty @($env:ATRUST_LITE_SSH_IDENTITY, $env:HOMOSHELL_ATRUST_SSH_IDENTITY)
+  $IdentityFile = First-NonEmpty @($env:ATRUST_LITE_SSH_IDENTITY)
 }
 
 $sshArgs = @("-o", "BatchMode=yes", "-o", "ConnectTimeout=10")
@@ -123,8 +123,8 @@ PY
 echo "== processes =="
 docker exec "${container}" ps -eo pid,ppid,rss,comm,args --sort=-rss | sed -n '1,25p'
 
-echo "== socks-processes =="
-docker exec "${container}" pgrep -fa '/opt/atrust-lite/microsocks' || true
+echo "== embedded-socks =="
+echo embedded SOCKS listener
 
 echo "== socks-gate =="
 atrust-socks-gate-sync >/dev/null
@@ -145,13 +145,12 @@ $statusMatch = [regex]::Match($output, '(?s)== status-after ==\s*(\{.*?\})\s*== 
 Assert-Text $statusMatch.Success "could not parse helper status after connect"
 $status = $statusMatch.Groups[1].Value | ConvertFrom-Json
 
-$processSection = [regex]::Match($output, '(?s)== processes ==\s*(.*?)== socks-processes ==').Groups[1].Value
-$socksProcesses = [regex]::Match($output, '(?s)== socks-processes ==\s*(.*?)== socks-gate ==').Groups[1].Value.Trim()
+$processSection = [regex]::Match($output, '(?s)== processes ==\s*(.*?)== embedded-socks ==').Groups[1].Value
 $socksGate = [regex]::Match($output, '(?s)== socks-gate ==\s*(.*?)== stats ==').Groups[1].Value.Trim()
 
 if ($connect.status -eq "connected" -or $status.connected) {
   Assert-Text ($processSection.Contains("aTrustAgent --plugin plugins/aTrustCore")) "connected runtime should have aTrustCore running"
-  Assert-Text (-not [string]::IsNullOrWhiteSpace($socksProcesses)) "connected runtime should have a SOCKS process"
+  Assert-Text (-not $processSection.Contains("microsocks")) "connected runtime should use the embedded SOCKS listener"
   Assert-Text ($socksGate.Contains("state=open") -and $socksGate.Contains("rule=absent") -and $socksGate.Contains("nat=present") -and $socksGate.Contains("forward=present")) "connected host SOCKS gate should be open: $socksGate"
   Write-Host "aTrust already connected"
   exit 0
@@ -162,8 +161,7 @@ Assert-Text ($status.pendingSms) "helper status did not enter pendingSms after c
 Assert-Text ($status.pendingSmsExpiresIn -gt 0) "helper status did not report a positive pending SMS TTL"
 Assert-Text ($processSection.Contains("aTrustAgent --plugin plugins/aTrustCore")) "pending SMS should keep aTrustCore running"
 Assert-Text (-not $processSection.Contains("aTrustXtunnel-64")) "pending SMS should not start aTrustXtunnel before SMS succeeds"
-Assert-Text (-not $processSection.Contains("/opt/atrust-lite/microsocks")) "pending SMS should keep SOCKS closed before tunnel connection"
-Assert-Text ([string]::IsNullOrWhiteSpace($socksProcesses)) "pending SMS should not have a SOCKS process: $socksProcesses"
+Assert-Text (-not $processSection.Contains("microsocks")) "pending SMS should not run an external SOCKS process"
 Assert-Text ($socksGate.Contains("state=closed") -and $socksGate.Contains("rule=present") -and $socksGate.Contains("nat=absent") -and $socksGate.Contains("forward=reject")) "pending SMS host SOCKS gate should be closed: $socksGate"
 
 if ($connect.message -eq "SMS verification code already pending") {

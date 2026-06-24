@@ -21,20 +21,20 @@ function First-NonEmpty {
 }
 
 if ([string]::IsNullOrWhiteSpace($HostName)) {
-  $HostName = First-NonEmpty @($env:ATRUST_LITE_HOST, $env:HOMOSHELL_ATRUST_HOST)
+  $HostName = First-NonEmpty @($env:ATRUST_LITE_HOST)
 }
 if ([string]::IsNullOrWhiteSpace($HostName)) {
   throw "HostName is required. Pass -HostName or set ATRUST_LITE_HOST."
 }
 if ([string]::IsNullOrWhiteSpace($User)) {
-  $User = First-NonEmpty @($env:ATRUST_LITE_SSH_USER, $env:HOMOSHELL_ATRUST_SSH_USER)
+  $User = First-NonEmpty @($env:ATRUST_LITE_SSH_USER)
 }
 if ([string]::IsNullOrWhiteSpace($User)) {
   $User = "root"
 }
 
 if ([string]::IsNullOrWhiteSpace($IdentityFile)) {
-  $IdentityFile = First-NonEmpty @($env:ATRUST_LITE_SSH_IDENTITY, $env:HOMOSHELL_ATRUST_SSH_IDENTITY)
+  $IdentityFile = First-NonEmpty @($env:ATRUST_LITE_SSH_IDENTITY)
 }
 
 $selected = 0

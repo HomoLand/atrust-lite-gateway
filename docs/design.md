@@ -1,27 +1,37 @@
 # aTrust Lite Gateway
 
-Last updated: 2026-06-12
+Last updated: 2026-06-24
 
-This document describes an SDK-only Sangfor aTrust SOCKS gateway workflow. It is
-intentionally written as a public-safe implementation note:
-deployment addresses, credentials, bootstrap hosts, and resource-group details
-belong in operator configuration, not in the source tree.
+This document describes an SDK-only Sangfor aTrust SOCKS runtime. It is
+intentionally written as a public-safe implementation note: deployment
+addresses, credentials, bootstrap hosts, routing policy, DNS policy, and
+site-specific automation belong in operator configuration, not in the source
+tree.
 
 ## Goal
 
 Provide a small, auditable workflow for a dedicated Linux gateway that can:
 
-1. stay idle with only PID 1 and the native SDK helper running;
+1. stay idle with only the Rust supervisor running;
 2. request SMS verification only when the operator explicitly asks;
 3. accept a user-provided SMS code without storing or logging OTP values;
-4. start the tunnel and SOCKS proxy only after the SDK reports connected state;
+4. start the tunnel and embedded SOCKS5 listener only after the SDK reports
+   connected state;
 5. expose a SOCKS5 endpoint after the tunnel is ready;
 6. converge stale externally-expired sessions back to a closed host gate;
 7. return to low-resource idle after disconnect or SMS timeout.
 
 The managed path does not use browser automation, mailbox polling, GUI
-automation, VNC, noVNC, Dante, a runtime package installer, or a second fallback
-VPN runtime.
+automation, VNC, noVNC, Dante, a runtime package installer, or a second VPN
+runtime.
+
+Docker is an optional packaging and deployment path, not the project boundary.
+The runtime can be carried by any host or image that provides the licensed
+aTrust SDK/Core/Xtunnel files and the required Linux network privileges.
+
+The runtime is a Rust supervisor. It owns the helper API, SDK interaction,
+aTrust Core/Xtunnel lifecycle, SMS TTL, and embedded SOCKS5 listener. There is
+no C helper fallback and no external SOCKS daemon in the managed runtime.
 
 ## Runtime Model
 
@@ -29,20 +39,16 @@ The gateway has three expected states.
 
 | State | Expected processes | SOCKS host gate | Notes |
 |---|---|---|---|
-| Idle | PID 1 plus `atrust-sdk-helper` | closed | `/status` must not wake aTrustCore |
-| Pending SMS | helper plus `aTrustCore` | closed | expires via helper TTL without polling |
-| Connected | helper, `aTrustCore`, `aTrustXtunnel`, `microsocks` | open | the gateway exposes SOCKS5 TCP connect |
+| Idle | `atrust-lite-supervisor` | closed | `/status` must not wake aTrustCore |
+| Pending SMS | supervisor plus `aTrustCore` | closed | expires via helper TTL without polling |
+| Connected | supervisor, `aTrustCore`, `aTrustXtunnel` | open | the supervisor exposes embedded SOCKS5 TCP connect |
 
-The helper owns aTrustCore, aTrustXtunnel, microsocks, SMS TTL, an optional
-connected-signal hook, and SOCKS gate state. PID 1 only supervises the helper
-with `wait -n`.
-
-A host-level `atrust-session-watchdog` process polls the helper `/status`
-endpoint, rewrites the host gate state to `open` only while the helper reports
-connected, and closes the gate plus asks the helper to disconnect when the
-session becomes stale. This handles server-side session expiry where the VPN
-controller logs the user out without the operator running a local disconnect
-command.
+The supervisor owns aTrustCore, aTrustXtunnel, SMS TTL, an optional
+connected-signal hook, the embedded SOCKS5 listener, SOCKS gate state, and a
+small stale-session watchdog. The watchdog periodically checks SDK/tunnel state,
+keeps the gate open only while connected, and closes Core/Xtunnel, the embedded
+SOCKS listener, and the host gate if the VPN controller expires the session
+without an operator disconnect.
 
 ## Host SOCKS Gate
 
@@ -59,10 +65,9 @@ The gate fails closed. A systemd path unit watches the state file and runs the
 sync service on changes. Operation scripts also run the sync command before
 asserting state so slow path-unit delivery does not cause false failures.
 
-The watchdog also runs the sync command during every connected observation. Its
-optional keepalive probes use the current gate `target` and `port` from
-`atrust-socks-gate-sync status`, so the gateway does not need to publish
-container SOCKS on host `127.0.0.1:1080`.
+The Rust supervisor writes the state file. The path unit applies changes on the
+host, so the gateway does not need to publish container SOCKS on host
+`127.0.0.1:1080`.
 
 ## Configuration
 
@@ -73,12 +78,11 @@ Common workstation variables:
 - `ATRUST_LITE_SSH_USER`: SSH user for the gateway.
 - `ATRUST_LITE_SSH_IDENTITY`: SSH private key path.
 
-The scripts also accept `HOMOSHELL_ATRUST_*` aliases for deployments that
-started from HomoShell integration. New consumers should use the `ATRUST_LITE_*`
-names.
-
 Gateway-side variables:
 
+- `ATRUST_IMAGE`: optional Docker image used by the provided runner. It defaults
+  to `hagb/docker-atrust:latest` for compatibility, but consumers can point it
+  at a slimmer runtime image.
 - `ATRUST_SERVER`: aTrust controller URL.
 - `ATRUST_USERNAME`, `ATRUST_PASSWORD`: loaded by the helper from root-only
   runtime configuration.
@@ -89,15 +93,8 @@ Gateway-side variables:
   when public DNS is not enough.
 - `ATRUST_CONNECTED_SIGNAL_FILE`: optional file touched after SOCKS is ready.
 
-Gateway-side watchdog variables are stored in
-`/etc/atrust-vpn/session-watchdog.env`:
-
-- `ATRUST_WATCHDOG_INTERVAL_SECONDS`: helper status poll interval.
-- `ATRUST_KEEPALIVE_URLS`: optional comma-separated URLs to probe through the
-  SOCKS endpoint while connected.
-- `ATRUST_KEEPALIVE_INTERVAL_SECONDS`: interval between keepalive probe rounds.
-- `ATRUST_WATCHDOG_SOCKS_URL`: SOCKS endpoint for keepalive probes; defaults to
-  `auto`, which resolves the current host gate target dynamically.
+- `ATRUST_WATCHDOG_INTERVAL_SECONDS`: supervisor stale-session check interval;
+  set to `0` to disable internal convergence.
 
 Credentials, helper tokens, router keys, OTP values, and deployment-only
 domains must stay in root-only runtime files, Kubernetes Secrets, or the
@@ -123,6 +120,14 @@ Deploy or update the gateway scripts:
 npm run deploy -- -HostName <gateway-host> -User <ssh-user>
 powershell -ExecutionPolicy Bypass -File scripts/deploy-atrust-lite.ps1 `
   -HostName <gateway-host> -User <ssh-user> -IdentityFile <key>
+```
+
+Optionally build a smaller Docker runtime image from an existing licensed
+aTrust image:
+
+```powershell
+npm run build-image -- -HostName <gateway-host> -User <ssh-user>
+npm run build-image -- -HostName <gateway-host> -User <ssh-user> -Flavor slim
 ```
 
 Operator flow:
@@ -153,13 +158,12 @@ npm run live -- -HostName <gateway-host> -User <ssh-user> -Expect Connected
 ```
 
 The connected submit path verifies helper status, `utun7`, connected runtime
-processes, SOCKS process state, and the host SOCKS gate. Routing, DNS facade,
+processes, embedded SOCKS listener state, and the host SOCKS gate. Routing, DNS facade,
 and OpenClash integration are downstream operator choices and are intentionally
 outside the core open-source gateway.
 
-For keepalive validation, configure only an operator-owned URL in
-`ATRUST_KEEPALIVE_URLS` and verify `journalctl -u atrust-session-watchdog`
-reports `keepalive ok`. Do not use private corporate domains in source or
+If a deployment needs application-level keepalive validation, keep it in
+operator-owned automation. Do not use private corporate domains in source or
 public documentation.
 
 ## Safety Rules
@@ -180,9 +184,8 @@ The implementation is complete when:
   gate behavior as its stable surface;
 - idle, pending-SMS, connected, rejected-SMS, disconnect, and SMS-expiry paths
   are covered by scripts or tests;
-- connected validation proves helper status, tunnel device, SOCKS process, and
+- connected validation proves helper status, tunnel device, embedded SOCKS listener, and
   host gate state;
-- the host watchdog keeps the gate converged and can optionally prove a
-  keepalive URL through SOCKS without hard-coded domains;
+- the Rust supervisor keeps the gate converged without hard-coded domains;
 - source-controlled files contain no credentials, OTPs, operator-specific IPs,
   internal domains, or page probe URLs.

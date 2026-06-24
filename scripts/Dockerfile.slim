@@ -1,0 +1,117 @@
+ARG ATRUST_SOURCE_IMAGE=hagb/docker-atrust:latest
+FROM ${ATRUST_SOURCE_IMAGE} AS collector
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+RUN mkdir -p /atrust-lite-root && \
+    copy_path() { \
+      local src="$1"; \
+      local dst="$1"; \
+      [ -e "${src}" ] || return 0; \
+      case "${src}" in \
+        /lib/x86_64-linux-gnu/*) dst="/usr/lib/x86_64-linux-gnu/${src#/lib/x86_64-linux-gnu/}" ;; \
+        /lib64/*) return 0 ;; \
+      esac; \
+      mkdir -p "/atrust-lite-root$(dirname "${dst}")"; \
+      cp -a "${src}" "/atrust-lite-root${dst}"; \
+      if [ -L "${src}" ]; then \
+        copy_path "$(readlink -f "${src}")"; \
+      fi; \
+    }; \
+    copy_path /usr/share/sangfor/aTrust/resources/bin; \
+    copy_path /usr/share/sangfor/aTrust/resources/lib; \
+    copy_path /usr/local/bin/detect-iptables.sh; \
+    copy_path /usr/local/bin/detect-route.sh; \
+    copy_path /usr/sbin/xtables-echook-multi; \
+    copy_path /usr/local/lib/fake-getlogin.so; \
+    copy_path /usr/local/lib/fake-hwaddr.so; \
+    mapfile -t elf_paths < <( \
+      find /usr/share/sangfor/aTrust/resources/bin /usr/share/sangfor/aTrust/resources/lib \
+        -type f \( -perm /111 -o -name '*.so' -o -name '*.so.*' \) -print \
+    ); \
+    for elf in "${elf_paths[@]}"; do \
+      ldd "${elf}" 2>/dev/null || true; \
+    done | awk '/=> \// { print $3 } /^\// { print $1 }' | sort -u > /tmp/atrust-lite-ldd-paths; \
+    while IFS= read -r lib; do \
+      copy_path "${lib}"; \
+    done < /tmp/atrust-lite-ldd-paths; \
+    find /atrust-lite-root/usr/share/sangfor/aTrust -type d -name app -prune -exec rm -rf {} +; \
+    find /atrust-lite-root/usr/share/sangfor/aTrust -type d -name shell -prune -exec rm -rf {} +; \
+    find /atrust-lite-root/usr/share/sangfor/aTrust -type d -name uem -prune -exec rm -rf {} +; \
+    rm -rf /atrust-lite-root/usr/share/sangfor/aTrust/locales \
+           /atrust-lite-root/usr/share/sangfor/aTrust/swiftshader \
+           /atrust-lite-root/usr/share/sangfor/aTrust/resources/app \
+           /atrust-lite-root/usr/share/sangfor/aTrust/resources/shell
+
+FROM debian:bookworm-slim
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+      bash \
+      ca-certificates \
+      coreutils \
+      curl \
+      gawk \
+      grep \
+      iproute2 \
+      iptables \
+      procps \
+      sed && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY --from=collector /atrust-lite-root/ /
+
+RUN mkdir -p /var/lib/dbus /home/sangfor && \
+    printf '0123456789abcdef0123456789abcdef\n' >/etc/machine-id && \
+    cp /etc/machine-id /var/lib/dbus/machine-id && \
+    grep -q '^sangfor:' /etc/group || printf 'sangfor:x:1234:\n' >>/etc/group && \
+    grep -q '^sangfor:' /etc/passwd || printf 'sangfor:x:1234:1234:sangfor:/home/sangfor:/usr/sbin/nologin\n' >>/etc/passwd && \
+    chown 1234:1234 /home/sangfor && \
+    printf '%s\n' \
+      '#!/bin/sh' \
+      'if [ "$*" = "--no-legend list-sessions" ]; then' \
+      '  echo 10644 1234 sangfor seat0' \
+      '  exit 0' \
+      'fi' \
+      'if [ "$1" = show-session ]; then' \
+      '  cat <<SESSION' \
+      'Id=10644' \
+      'User=1234' \
+      'Name=sangfor' \
+      'Timestamp=Mon 2023-03-06 14:52:44 CST' \
+      'TimestampMonotonic=1097012996679' \
+      'VTNr=7' \
+      'Seat=seat0' \
+      'Display=:1' \
+      'Remote=no' \
+      'Service=sddm' \
+      'Desktop=KDE' \
+      'Scope=session-10644.scope' \
+      'Leader=2268286' \
+      'Audit=10644' \
+      'Type=x11' \
+      'Class=user' \
+      'Active=yes' \
+      'State=active' \
+      'IdleHint=no' \
+      'IdleSinceHint=0' \
+      'IdleSinceHintMonotonic=0' \
+      'LockedHint=no' \
+      'SESSION' \
+      '  exit 0' \
+      'fi' \
+      'exit 1' >/usr/bin/loginctl && \
+    chmod 0755 /usr/bin/loginctl && \
+    printf '%s\n' '#!/bin/sh' 'exit 0' >/usr/bin/systemctl && \
+    chmod 0755 /usr/bin/systemctl
+
+ENV SANGFOR_ROOT=/usr/share/sangfor
+ENV VPN_ROOT=/usr/share/sangfor/aTrust
+ENV VPN_RESOURCES=/usr/share/sangfor/aTrust/resources
+ENV VPN_BIN=/usr/share/sangfor/aTrust/resources/bin
+ENV LD_LIBRARY_PATH=/usr/share/sangfor/aTrust:/usr/share/sangfor/aTrust/resources/bin
+
+WORKDIR /usr/share/sangfor/aTrust/resources/bin
+CMD ["/opt/atrust-lite/atrust-lite-supervisor", "run"]

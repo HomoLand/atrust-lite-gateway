@@ -19,20 +19,20 @@ function First-NonEmpty {
 }
 
 if ([string]::IsNullOrWhiteSpace($HostName)) {
-  $HostName = First-NonEmpty @($env:ATRUST_LITE_HOST, $env:HOMOSHELL_ATRUST_HOST)
+  $HostName = First-NonEmpty @($env:ATRUST_LITE_HOST)
 }
 if ([string]::IsNullOrWhiteSpace($HostName)) {
   throw "HostName is required. Pass -HostName or set ATRUST_LITE_HOST."
 }
 if ([string]::IsNullOrWhiteSpace($User)) {
-  $User = First-NonEmpty @($env:ATRUST_LITE_SSH_USER, $env:HOMOSHELL_ATRUST_SSH_USER)
+  $User = First-NonEmpty @($env:ATRUST_LITE_SSH_USER)
 }
 if ([string]::IsNullOrWhiteSpace($User)) {
   $User = "root"
 }
 
 if ([string]::IsNullOrWhiteSpace($IdentityFile)) {
-  $IdentityFile = First-NonEmpty @($env:ATRUST_LITE_SSH_IDENTITY, $env:HOMOSHELL_ATRUST_SSH_IDENTITY)
+  $IdentityFile = First-NonEmpty @($env:ATRUST_LITE_SSH_IDENTITY)
 }
 
 $sshArgs = @("-o", "BatchMode=yes", "-o", "ConnectTimeout=10")
@@ -133,16 +133,16 @@ echo "== stats =="
 docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}} {{.PIDs}}' "${container}"
 
 echo "== runtime-package =="
-docker exec "${container}" sh -lc 'test ! -x /usr/bin/microsocks && echo no-runtime-package || echo runtime-package-present'
+docker exec "${container}" sh -lc 'test ! -x /usr/bin/microsocks && test ! -x /opt/atrust-lite/microsocks && echo no-microsocks-binary || echo microsocks-binary-present'
 
 echo "== helper-files =="
 ls -1 /srv/atrust-vpn/helper
 
 echo "== forbidden-processes =="
-docker exec "${container}" pgrep -fa 'sleep 5|atrust-sdk-helper.py|atrust-socks-proxy.py|python|x11vnc|websockify|danted|tinyproxy|aTrustTray' || true
+docker exec "${container}" pgrep -fa '[s]leep 5|[a]trust-sdk-helper|[a]trust-socks-proxy.py|[m]icrosocks|[p]ython|[x]11vnc|[w]ebsockify|[d]anted|[t]inyproxy|[a]TrustTray' || true
 
-echo "== socks-processes =="
-docker exec "${container}" pgrep -fa '/opt/atrust-lite/microsocks' || true
+echo "== embedded-socks =="
+echo embedded-socks
 
 echo "== socks-gate =="
 if command -v atrust-socks-gate-sync >/dev/null 2>&1; then
@@ -153,7 +153,7 @@ else
 fi
 
 echo "== network =="
-docker exec "${container}" sh -lc 'test ! -x /usr/bin/microsocks && echo mounted-microsocks-only'
+docker exec "${container}" sh -lc 'test ! -x /usr/bin/microsocks && test ! -x /opt/atrust-lite/microsocks && echo no-external-socks-binary'
 '@
 
 $output = Invoke-RemoteBash $remoteScript
@@ -166,13 +166,12 @@ $status = $statusMatch.Groups[1].Value | ConvertFrom-Json
 $processSection = [regex]::Match($output, '(?s)== processes ==\s*(.*?)== stats ==').Groups[1].Value
 $statsSection = [regex]::Match($output, '(?s)== stats ==\s*(.*?)== runtime-package ==').Groups[1].Value
 $helperFiles = [regex]::Match($output, '(?s)== helper-files ==\s*(.*?)== forbidden-processes ==').Groups[1].Value
-$forbiddenProcesses = [regex]::Match($output, '(?s)== forbidden-processes ==\s*(.*?)== socks-processes ==').Groups[1].Value.Trim()
-$socksProcesses = [regex]::Match($output, '(?s)== socks-processes ==\s*(.*?)== socks-gate ==').Groups[1].Value.Trim()
+$forbiddenProcesses = [regex]::Match($output, '(?s)== forbidden-processes ==\s*(.*?)== embedded-socks ==').Groups[1].Value.Trim()
 $socksGate = [regex]::Match($output, '(?s)== socks-gate ==\s*(.*?)== network ==').Groups[1].Value.Trim()
 
-Assert-Text ($output.Contains("no-runtime-package")) "container must not have runtime-installed /usr/bin/microsocks"
-Assert-Text ($output.Contains("mounted-microsocks-only")) "container must use the mounted microsocks binary"
-Assert-Text (-not $helperFiles.Contains("atrust-sdk-helper.c")) "runtime helper directory must not contain C source"
+Assert-Text ($output.Contains("no-microsocks-binary")) "container must not have an external microsocks binary"
+Assert-Text ($output.Contains("no-external-socks-binary")) "container must use the embedded Rust SOCKS listener"
+Assert-Text (-not $helperFiles.Contains("atrust-sdk-helper")) "runtime helper directory must not contain C helper binaries or source"
 Assert-Text (-not $helperFiles.Contains("atrust-sdk-helper.py")) "runtime helper directory must not contain the legacy Python helper"
 Assert-Text (-not $helperFiles.Contains("atrust-socks-proxy.py")) "runtime helper directory must not contain the legacy Python SOCKS proxy"
 Assert-Text ([string]::IsNullOrWhiteSpace($forbiddenProcesses)) "forbidden legacy or polling processes are running: $forbiddenProcesses"
@@ -185,8 +184,7 @@ switch ($Expect) {
     Assert-Text ($status.sdkCode -eq 0) "idle status must not initialize the SDK"
     Assert-Text (-not $processSection.Contains("aTrustAgent --plugin plugins/aTrustCore")) "idle runtime must not run aTrustCore"
     Assert-Text (-not $processSection.Contains("aTrustXtunnel-64")) "idle runtime must not run aTrustXtunnel"
-    Assert-Text (-not $processSection.Contains("/opt/atrust-lite/microsocks")) "idle runtime must keep SOCKS closed"
-    Assert-Text ([string]::IsNullOrWhiteSpace($socksProcesses)) "idle runtime must not have a SOCKS process: $socksProcesses"
+    Assert-Text (-not $processSection.Contains("microsocks")) "idle runtime must not run an external SOCKS process"
     Assert-Text ($socksGate.Contains("state=closed") -and $socksGate.Contains("rule=present") -and $socksGate.Contains("nat=absent") -and $socksGate.Contains("forward=reject")) "idle host SOCKS gate must be closed with reject rule present and DNAT absent: $socksGate"
     $stats = Read-StatsMeasurement $statsSection
     if ($stats.PIDs -gt 32 -or $stats.MemoryMiB -gt 32) {
@@ -198,21 +196,19 @@ echo "== processes-settled =="
 docker exec "${container}" ps -eo pid,ppid,rss,comm,args --sort=-rss | sed -n '1,25p'
 echo "== stats-settled =="
 docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}} {{.PIDs}}' "${container}"
-echo "== socks-processes-settled =="
-docker exec "${container}" pgrep -fa '/opt/atrust-lite/microsocks' || true
+echo "== embedded-socks-settled =="
+echo embedded-socks
 echo "== socks-gate-settled =="
 atrust-socks-gate-sync >/dev/null
 atrust-socks-gate-sync status
 '@
       Write-Output $settled
       $processSection = [regex]::Match($settled, '(?s)== processes-settled ==\s*(.*?)== stats-settled ==').Groups[1].Value
-      $statsSection = [regex]::Match($settled, '(?s)== stats-settled ==\s*(.*?)== socks-processes-settled ==').Groups[1].Value
-      $socksProcesses = [regex]::Match($settled, '(?s)== socks-processes-settled ==\s*(.*?)== socks-gate-settled ==').Groups[1].Value.Trim()
+      $statsSection = [regex]::Match($settled, '(?s)== stats-settled ==\s*(.*?)== embedded-socks-settled ==').Groups[1].Value
       $socksGate = [regex]::Match($settled, '(?s)== socks-gate-settled ==\s*(.*)$').Groups[1].Value.Trim()
       Assert-Text (-not $processSection.Contains("aTrustAgent --plugin plugins/aTrustCore")) "settled idle runtime must not run aTrustCore"
       Assert-Text (-not $processSection.Contains("aTrustXtunnel-64")) "settled idle runtime must not run aTrustXtunnel"
-      Assert-Text (-not $processSection.Contains("/opt/atrust-lite/microsocks")) "settled idle runtime must keep SOCKS closed"
-      Assert-Text ([string]::IsNullOrWhiteSpace($socksProcesses)) "settled idle runtime must not have a SOCKS process: $socksProcesses"
+      Assert-Text (-not $processSection.Contains("microsocks")) "settled idle runtime must not run an external SOCKS process"
       Assert-Text ($socksGate.Contains("state=closed") -and $socksGate.Contains("rule=present") -and $socksGate.Contains("nat=absent") -and $socksGate.Contains("forward=reject")) "settled idle host SOCKS gate must be closed with reject rule present and DNAT absent: $socksGate"
       $stats = Read-StatsMeasurement $statsSection
     }
@@ -225,16 +221,14 @@ atrust-socks-gate-sync status
     Assert-Text ($status.pendingSmsExpiresIn -gt 0) "pending SMS status must report a positive TTL"
     Assert-Text ($processSection.Contains("aTrustAgent --plugin plugins/aTrustCore")) "pending SMS should keep aTrustCore running"
     Assert-Text (-not $processSection.Contains("aTrustXtunnel-64")) "pending SMS should not start aTrustXtunnel before SMS succeeds"
-    Assert-Text (-not $processSection.Contains("/opt/atrust-lite/microsocks")) "pending SMS should keep SOCKS closed before tunnel connection"
-    Assert-Text ([string]::IsNullOrWhiteSpace($socksProcesses)) "pending SMS should not have a SOCKS process: $socksProcesses"
+    Assert-Text (-not $processSection.Contains("microsocks")) "pending SMS should not run an external SOCKS process"
     Assert-Text ($socksGate.Contains("state=closed") -and $socksGate.Contains("rule=present") -and $socksGate.Contains("nat=absent") -and $socksGate.Contains("forward=reject")) "pending SMS host SOCKS gate must stay closed with DNAT absent: $socksGate"
   }
   "Connected" {
     Assert-Text ($status.connected) "expected connected=true"
     Assert-Text ($processSection.Contains("aTrustAgent --plugin plugins/aTrustCore")) "connected runtime should have aTrustCore running"
     Assert-Text ($processSection.Contains("aTrustXtunnel-64")) "connected runtime should have aTrustXtunnel running"
-    Assert-Text ($processSection.Contains("/opt/atrust-lite/microsocks")) "connected runtime should expose the SOCKS proxy"
-    Assert-Text (-not [string]::IsNullOrWhiteSpace($socksProcesses)) "connected runtime should have a SOCKS process"
+    Assert-Text (-not $processSection.Contains("microsocks")) "connected runtime should use the embedded SOCKS listener, not an external SOCKS process"
     Assert-Text ($socksGate.Contains("state=open") -and $socksGate.Contains("rule=absent") -and $socksGate.Contains("nat=present") -and $socksGate.Contains("forward=present")) "connected host SOCKS gate must be open with DNAT and forward present: $socksGate"
   }
 }

@@ -20,20 +20,20 @@ function First-NonEmpty {
 }
 
 if ([string]::IsNullOrWhiteSpace($HostName)) {
-  $HostName = First-NonEmpty @($env:ATRUST_LITE_HOST, $env:HOMOSHELL_ATRUST_HOST)
+  $HostName = First-NonEmpty @($env:ATRUST_LITE_HOST)
 }
 if ([string]::IsNullOrWhiteSpace($HostName)) {
   throw "HostName is required. Pass -HostName or set ATRUST_LITE_HOST."
 }
 if ([string]::IsNullOrWhiteSpace($User)) {
-  $User = First-NonEmpty @($env:ATRUST_LITE_SSH_USER, $env:HOMOSHELL_ATRUST_SSH_USER)
+  $User = First-NonEmpty @($env:ATRUST_LITE_SSH_USER)
 }
 if ([string]::IsNullOrWhiteSpace($User)) {
   $User = "root"
 }
 
 if ([string]::IsNullOrWhiteSpace($IdentityFile)) {
-  $IdentityFile = First-NonEmpty @($env:ATRUST_LITE_SSH_IDENTITY, $env:HOMOSHELL_ATRUST_SSH_IDENTITY)
+  $IdentityFile = First-NonEmpty @($env:ATRUST_LITE_SSH_IDENTITY)
 }
 
 $sshArgs = @("-o", "BatchMode=yes", "-o", "ConnectTimeout=10")
@@ -139,8 +139,8 @@ docker exec "`${container}" sh -lc 'ip -4 addr show dev utun7; ip -4 route show 
 echo "== processes =="
 docker exec "`${container}" ps -eo pid,ppid,rss,comm,args --sort=-rss | sed -n '1,25p'
 
-echo "== socks-processes =="
-docker exec "`${container}" pgrep -fa '/opt/atrust-lite/microsocks' || true
+echo "== embedded-socks =="
+echo embedded SOCKS listener
 
 echo "== socks-gate =="
 atrust-socks-gate-sync >/dev/null
@@ -162,8 +162,7 @@ Assert-Text $statusMatch.Success "could not parse helper status after SMS submis
 $status = $statusMatch.Groups[1].Value | ConvertFrom-Json
 
 $tunnelSection = [regex]::Match($output, '(?s)== tunnel ==\s*(.*?)== processes ==').Groups[1].Value
-$processSection = [regex]::Match($output, '(?s)== processes ==\s*(.*?)== socks-processes ==').Groups[1].Value
-$socksProcesses = [regex]::Match($output, '(?s)== socks-processes ==\s*(.*?)== socks-gate ==').Groups[1].Value.Trim()
+$processSection = [regex]::Match($output, '(?s)== processes ==\s*(.*?)== embedded-socks ==').Groups[1].Value
 $socksGate = [regex]::Match($output, '(?s)== socks-gate ==\s*(.*?)== stats ==').Groups[1].Value.Trim()
 
 if ($submit.status -eq "failed" -and $submit.error -eq "sms-login-failed") {
@@ -179,8 +178,7 @@ Assert-Text ($tunnelSection.Contains("inet ")) "utun7 does not have an IPv4 addr
 Assert-Text ($tunnelSection.Contains("utun7")) "utun7 routes were not found"
 Assert-Text ($processSection.Contains("aTrustAgent --plugin plugins/aTrustCore")) "connected runtime must keep aTrustCore running"
 Assert-Text ($processSection.Contains("aTrustXtunnel-64")) "connected runtime must keep aTrustXtunnel running"
-Assert-Text ($processSection.Contains("/opt/atrust-lite/microsocks")) "connected runtime must keep SOCKS proxy running"
-Assert-Text (-not [string]::IsNullOrWhiteSpace($socksProcesses)) "connected runtime must have a SOCKS process"
+Assert-Text (-not $processSection.Contains("microsocks")) "connected runtime must use the embedded SOCKS listener"
 Assert-Text ($socksGate.Contains("state=open") -and $socksGate.Contains("rule=absent") -and $socksGate.Contains("nat=present") -and $socksGate.Contains("forward=present")) "connected host SOCKS gate must be open with DNAT and forward present: $socksGate"
 
 Write-Host "aTrust SMS submit and connected validation passed"

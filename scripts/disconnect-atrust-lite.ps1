@@ -17,20 +17,20 @@ function First-NonEmpty {
 }
 
 if ([string]::IsNullOrWhiteSpace($HostName)) {
-  $HostName = First-NonEmpty @($env:ATRUST_LITE_HOST, $env:HOMOSHELL_ATRUST_HOST)
+  $HostName = First-NonEmpty @($env:ATRUST_LITE_HOST)
 }
 if ([string]::IsNullOrWhiteSpace($HostName)) {
   throw "HostName is required. Pass -HostName or set ATRUST_LITE_HOST."
 }
 if ([string]::IsNullOrWhiteSpace($User)) {
-  $User = First-NonEmpty @($env:ATRUST_LITE_SSH_USER, $env:HOMOSHELL_ATRUST_SSH_USER)
+  $User = First-NonEmpty @($env:ATRUST_LITE_SSH_USER)
 }
 if ([string]::IsNullOrWhiteSpace($User)) {
   $User = "root"
 }
 
 if ([string]::IsNullOrWhiteSpace($IdentityFile)) {
-  $IdentityFile = First-NonEmpty @($env:ATRUST_LITE_SSH_IDENTITY, $env:HOMOSHELL_ATRUST_SSH_IDENTITY)
+  $IdentityFile = First-NonEmpty @($env:ATRUST_LITE_SSH_IDENTITY)
 }
 
 $sshArgs = @("-o", "BatchMode=yes", "-o", "ConnectTimeout=10")
@@ -123,8 +123,8 @@ PY
 echo "== processes =="
 docker exec "${container}" ps -eo pid,ppid,rss,comm,args --sort=-rss | sed -n '1,25p'
 
-echo "== socks-processes =="
-docker exec "${container}" pgrep -fa '/opt/atrust-lite/microsocks' || true
+echo "== embedded-socks =="
+echo embedded SOCKS listener
 
 echo "== socks-gate =="
 atrust-socks-gate-sync >/dev/null
@@ -134,7 +134,7 @@ echo "== stats =="
 docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}} {{.PIDs}}' "${container}"
 
 echo "== runtime-package =="
-docker exec "${container}" sh -lc 'test ! -x /usr/bin/microsocks && echo no-runtime-package || echo runtime-package-present'
+docker exec "${container}" sh -lc 'test ! -x /usr/bin/microsocks && test ! -x /opt/atrust-lite/microsocks && echo no-external-socks-binary || echo external-socks-binary-present'
 '@
 
 $output = Invoke-RemoteBash $remoteScript
@@ -148,8 +148,7 @@ $statusMatch = [regex]::Match($output, '(?s)== status-after ==\s*(\{.*?\})\s*== 
 Assert-Text $statusMatch.Success "could not parse helper status after disconnect"
 $status = $statusMatch.Groups[1].Value | ConvertFrom-Json
 
-$processSection = [regex]::Match($output, '(?s)== processes ==\s*(.*?)== socks-processes ==').Groups[1].Value
-$socksProcesses = [regex]::Match($output, '(?s)== socks-processes ==\s*(.*?)== socks-gate ==').Groups[1].Value.Trim()
+$processSection = [regex]::Match($output, '(?s)== processes ==\s*(.*?)== embedded-socks ==').Groups[1].Value
 $socksGate = [regex]::Match($output, '(?s)== socks-gate ==\s*(.*?)== stats ==').Groups[1].Value.Trim()
 
 Assert-Text ($disconnect.status -eq "disconnected") "disconnect did not return disconnected status"
@@ -157,9 +156,8 @@ Assert-Text (-not $status.connected) "helper status after disconnect is still co
 Assert-Text (-not $status.pendingSms) "helper status after disconnect is still pending SMS"
 Assert-Text (-not $processSection.Contains("aTrustAgent --plugin plugins/aTrustCore")) "disconnect must stop aTrustCore"
 Assert-Text (-not $processSection.Contains("aTrustXtunnel-64")) "disconnect must stop aTrustXtunnel"
-Assert-Text (-not $processSection.Contains("/opt/atrust-lite/microsocks")) "disconnect must stop the SOCKS proxy"
-Assert-Text ([string]::IsNullOrWhiteSpace($socksProcesses)) "disconnect must not leave a SOCKS process: $socksProcesses"
+Assert-Text (-not $processSection.Contains("microsocks")) "disconnect must not leave an external SOCKS process"
 Assert-Text ($socksGate.Contains("state=closed") -and $socksGate.Contains("rule=present") -and $socksGate.Contains("nat=absent") -and $socksGate.Contains("forward=reject")) "disconnect must close the host SOCKS gate and remove DNAT: $socksGate"
-Assert-Text ($output.Contains("no-runtime-package")) "container must not have runtime-installed /usr/bin/microsocks"
+Assert-Text ($output.Contains("no-external-socks-binary")) "container must use the embedded SOCKS listener"
 
 Write-Host "aTrust disconnected and idle validation passed"

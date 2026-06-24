@@ -2,43 +2,43 @@
 
 > 中文版: [README.zh-CN.md](README.zh-CN.md)
 
-SDK-only Sangfor aTrust gateway that exposes exactly one useful public surface:
-a SOCKS5 endpoint after the VPN tunnel is connected.
+Minimal SDK-only Sangfor aTrust runtime. A Rust supervisor wraps the aTrust SDK
+login flow, starts the VPN tunnel on demand, and exposes an embedded SOCKS5
+listener only after the tunnel is connected.
 
-This project is intentionally small. It does not ship a GUI, VNC/noVNC,
-browser automation, mailbox polling, a route-sync engine, DNS facade rules, or
-OpenClash configuration. Those belong in the operator's own network layer.
+## What Is Included
 
-## What It Does
+- `scripts/atrust-lite-supervisor.rs`: Rust supervisor, helper API, SMS flow,
+  aTrust Core/Xtunnel lifecycle, stale-session watchdog, and embedded SOCKS5
+  listener.
+- `scripts/Dockerfile.scratch`: optional minimal image recipe that keeps only
+  the runtime files needed by the supervisor.
+- `scripts/Dockerfile.slim`: optional Debian-based image recipe for debugging
+  and compatibility.
+- `scripts/atrust-vpn-run.sh`: optional Docker runner for the gateway runtime.
+- `scripts/atrust-socks-gate-sync.sh`: host-side SOCKS gate that fails closed.
+  Stale-session convergence is built into the Rust supervisor.
+- `scripts/*-atrust-lite*.ps1`: Windows-side deploy, connect, SMS, disconnect,
+  and live-check commands.
+- `docs/design.md`: lower-level design and verification notes.
 
-- Keeps the container idle with only PID 1 and a native C helper.
-- Starts `aTrustCore` only when an operator requests a connection.
-- Handles SMS MFA through an explicit request/submit flow.
-- Starts `aTrustXtunnel` and `microsocks` only after SDK login succeeds.
-- Opens the host SOCKS gate only while connected, and fails closed otherwise.
-- Runs a host watchdog that keeps gate state converged and can run optional
-  keepalive probes through the connected SOCKS endpoint.
-- Stops tunnel/SOCKS processes again on disconnect or SMS timeout.
+The stable surface is small:
 
-## Layout
+```text
+operator script -> Rust supervisor API -> aTrust SDK/Core/Xtunnel -> embedded SOCKS5
+```
 
-- `scripts/atrust-sdk-helper.c`: native helper around the aTrust SDK.
-- `scripts/atrust-lite-runtime.sh`: minimal PID 1 runtime.
-- `scripts/atrust-vpn-run.sh`: Docker runner for the gateway container.
-- `scripts/atrust-socks-gate-sync.sh`: host iptables gate for SOCKS exposure.
-- `scripts/atrust-session-watchdog.py`: host state watchdog and optional
-  keepalive runner.
-- `scripts/*-atrust-lite*.ps1`: deploy, connect, SMS, disconnect, and live
-  validation commands from a Windows workstation.
-- `docs/design.md`: design notes, safety rules, and verification model.
+Docker is only one deployment option. The project surface is the runtime,
+helper API, operation scripts, and SOCKS exposure control.
 
 ## Requirements
 
-- A Linux gateway host with Docker, systemd, iptables, and `/dev/net/tun`.
-- A base image that contains a licensed aTrust installation and SDK library.
-  The scripts default to `hagb/docker-atrust:latest`.
-- Root or passwordless sudo on the gateway host for deployment and iptables
-  gate management.
+- A Linux gateway host with systemd, iptables, and `/dev/net/tun`.
+- A licensed aTrust installation and SDK library available to the runtime.
+- Docker if you use the provided optional runner or slim image recipe.
+- Network access from the gateway to install the latest Rust toolchain in the
+  temporary source-image build container during deploy.
+- Root or passwordless sudo on the gateway host.
 - PowerShell and OpenSSH on the operator workstation.
 
 This repository does not redistribute Sangfor aTrust binaries, SDK libraries,
@@ -46,7 +46,7 @@ licenses, credentials, or company-specific configuration.
 
 ## Quick Start
 
-Configure host-side SSH variables on your workstation:
+Configure the gateway SSH target on your workstation:
 
 ```powershell
 $env:ATRUST_LITE_HOST = "<gateway-host>"
@@ -60,14 +60,25 @@ Deploy the runtime:
 npm run deploy
 ```
 
-Create the root-only gateway runtime env file, for example:
+Optional: build a minimal runtime image from an existing licensed aTrust image:
+
+```powershell
+npm run build-image -- -HostName <gateway-host> -User <ssh-user>
+```
+
+Use `-Flavor slim` if you want a Debian-based image for troubleshooting.
+
+When using Docker, `scripts/atrust-vpn-run.sh` reads `ATRUST_IMAGE`; the default
+remains `hagb/docker-atrust:latest` for compatibility.
+
+Create the root-only runtime env file on the gateway host:
 
 ```bash
 sudo install -d -m 0700 /srv/atrust-vpn/root/.atrust-lite
 sudoedit /srv/atrust-vpn/root/.atrust-lite/helper.env
 ```
 
-Minimum `helper.env` keys:
+Minimum `helper.env`:
 
 ```dotenv
 ATRUST_SERVER=https://connect.example:443
@@ -76,27 +87,11 @@ ATRUST_PASSWORD=change-me
 ATRUST_HELPER_TOKEN=change-me
 ```
 
-Optional host-side keepalive probes live in
-`/etc/atrust-vpn/session-watchdog.env`:
-
-```dotenv
-ATRUST_KEEPALIVE_URLS=
-ATRUST_KEEPALIVE_INTERVAL_SECONDS=300
-```
-
-Leave `ATRUST_KEEPALIVE_URLS` empty unless you have validated a safe
-operator-owned endpoint.
-
-Request SMS, then submit the received code:
+Request SMS, submit the received code, and validate the tunnel:
 
 ```powershell
 npm run request-sms
 npm run submit-sms -- -SmsCode 123456
-```
-
-Validate connected state:
-
-```powershell
 npm run live -- -Expect Connected
 ```
 
@@ -106,32 +101,33 @@ Disconnect:
 npm run disconnect
 ```
 
-## Security Model
-
-- MFA is not bypassed or weakened.
-- OTP values are accepted only as explicit user input and are not stored.
-- SOCKS is not published by Docker; the host gate opens only after connected
-  state is verified.
-- The watchdog closes stale externally-expired sessions instead of leaving a
-  half-open SOCKS gate.
-- `/status` must not wake the SDK or start aTrust processes while idle.
-- Operator-specific domains, routes, DNS rules, and credentials stay outside
-  the repository.
-
-## Validation
-
-Static invariant test:
+## Commands
 
 ```powershell
-npm test
-```
-
-Live checks:
-
-```powershell
+npm run deploy
+npm run build-image -- -HostName <gateway-host> -User <ssh-user>
+npm run connect
+npm run request-sms
+npm run submit-sms -- -SmsCode 123456
 npm run live -- -Expect Idle
 npm run live -- -Expect PendingSms
 npm run live -- -Expect Connected
+npm run disconnect
+```
+
+## Security Notes
+
+- MFA is not bypassed or weakened.
+- OTP values are accepted only as explicit user input and are not stored.
+- SOCKS is exposed only after connected state is verified.
+- `/status` must not wake the SDK or start aTrust processes while idle.
+- Credentials, tokens, internal domains, and operator-specific routing stay in
+  runtime configuration, not in the source tree.
+
+## Validation
+
+```powershell
+npm test
 ```
 
 ## License
