@@ -149,6 +149,8 @@ Assert-Contains $supervisor 'ATRUST_SOCKS_CONNECT_TIMEOUT_SECONDS' `
   "Rust SOCKS connect timeout must be configurable"
 Assert-Contains $supervisor 'ATRUST_WATCHDOG_INTERVAL_SECONDS' `
   "Rust supervisor must own stale-session watchdog configuration"
+Assert-Contains $supervisor 'ATRUST_PENDING_SMS_TTL_SECONDS", "300"' `
+  "Rust supervisor default SMS pending window must match the five-minute aTrust code lifetime"
 Assert-Contains $supervisor 'fn watchdog_tick_if_due(&mut self)' `
   "Rust supervisor must keep stale-session convergence in-process"
 Assert-NotContains $supervisor 'python3' `

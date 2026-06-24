@@ -104,9 +104,9 @@ impl Config {
             socks_gate_state_file: env_value("ATRUST_SOCKS_GATE_STATE_FILE", DEFAULT_SOCKS_GATE_STATE_FILE),
             socks_port: env_value("ATRUST_SOCKS_PORT", "1080").parse().unwrap_or(1080),
             sdk_api_log: env_value("ATRUST_SDK_API_LOG", DEFAULT_SDK_API_LOG),
-            pending_sms_ttl_seconds: env_value("ATRUST_PENDING_SMS_TTL_SECONDS", "90")
+            pending_sms_ttl_seconds: env_value("ATRUST_PENDING_SMS_TTL_SECONDS", "300")
                 .parse()
-                .unwrap_or(90),
+                .unwrap_or(300),
             vpn_tun: env_value("VPN_TUN", "utun7"),
             watchdog_interval_seconds: env_value("ATRUST_WATCHDOG_INTERVAL_SECONDS", "30")
                 .parse()
@@ -168,7 +168,7 @@ impl Config {
             "ATRUST_SOCKS_GATE_STATE_FILE" => self.socks_gate_state_file = value,
             "ATRUST_SDK_API_LOG" => self.sdk_api_log = value,
             "ATRUST_PENDING_SMS_TTL_SECONDS" => {
-                self.pending_sms_ttl_seconds = value.parse().unwrap_or(90)
+                self.pending_sms_ttl_seconds = value.parse().unwrap_or(300)
             }
             "ATRUST_WATCHDOG_INTERVAL_SECONDS" => {
                 self.watchdog_interval_seconds = value.parse().unwrap_or(30)
