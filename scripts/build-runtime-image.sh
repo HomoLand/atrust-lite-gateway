@@ -113,6 +113,9 @@ fi
 if [[ -n "${SHA256}" ]]; then
   init_args+=(--sha256 "${SHA256}")
 fi
+if [[ "${FLAVOR}" == "slim" ]]; then
+  init_args+=(--skip-dependency-check)
+fi
 init_args+=("${ACCEPT_ARGS[@]}")
 
 bash "${SCRIPT_DIR}/init-atrust-runtime.sh" "${init_args[@]}"

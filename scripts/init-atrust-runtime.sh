@@ -11,6 +11,9 @@ This script runs only on the user's build/install host. It extracts the
 licensed upstream aTrust .deb locally and creates an atrust-lite runtime root.
 The project does not redistribute Sangfor aTrust binaries or prebuilt images
 containing them.
+
+Use --skip-dependency-check only when a later packaging layer, such as the slim
+Dockerfile, will provide distro shared libraries.
 USAGE
 }
 
@@ -29,6 +32,7 @@ SHA256=""
 OUTPUT_ROOT=""
 ACCEPT_LICENSE=0
 KEEP_TEMP=0
+SKIP_DEPENDENCY_CHECK=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -58,6 +62,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --keep-temp)
       KEEP_TEMP=1
+      shift
+      ;;
+    --skip-dependency-check)
+      SKIP_DEPENDENCY_CHECK=1
       shift
       ;;
     -h|--help)
@@ -485,5 +493,38 @@ test -x "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/aTrustAgent"
 test -x "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/aTrustXtunnel-64"
 test -f "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/libaTrustSDK.so"
 test -d "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/plugins/aTrustCore"
+
+verify_runtime_deps() {
+  local runtime_ld_path missing
+  runtime_ld_path="${OUTPUT_ROOT}/usr/share/sangfor/aTrust:${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin:${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/lib"
+  missing="$(
+    LD_LIBRARY_PATH="${runtime_ld_path}" \
+      ldd \
+        "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/libaTrustSDK.so" \
+        "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/plugins/aTrustCore/libaTrustCore.so" \
+        "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/aTrustAgent" \
+        "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/aTrustXtunnel-64" \
+        2>/dev/null | awk '/not found/ { print $1 }' | sort -u
+  )"
+  if [[ -n "${missing}" ]]; then
+    cat >&2 <<EOF
+init-atrust-runtime: missing shared libraries after extraction:
+${missing}
+
+Install the distro runtime libraries on this build host and run this script
+again so they can be copied into the runtime root. Common Debian/Ubuntu package
+names for recent aTrust builds:
+  libx11-6 libxtst6 libproxy1v5 libharfbuzz0b libgl1
+
+For the slim Docker image path, the Dockerfile provides these libraries; pass
+--skip-dependency-check only for that packaging layer.
+EOF
+    exit 1
+  fi
+}
+
+if [[ "${SKIP_DEPENDENCY_CHECK}" != "1" ]]; then
+  verify_runtime_deps
+fi
 
 echo "created local aTrust lite runtime root: ${OUTPUT_ROOT}"

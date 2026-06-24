@@ -64,7 +64,7 @@ fi
 mount_all
 
 PATH_VALUE="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-LD_LIBRARY_PATH_VALUE="/usr/share/sangfor/aTrust:/usr/share/sangfor/aTrust/resources/bin${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+LD_LIBRARY_PATH_VALUE="/usr/share/sangfor/aTrust:/usr/share/sangfor/aTrust/resources/bin:/usr/share/sangfor/aTrust/resources/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
 env_args=(
   "PATH=${PATH_VALUE}"

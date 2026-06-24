@@ -45,6 +45,14 @@ Generated roots and images can contain Sangfor binaries, but they are local
 artifacts created by the user. They are not committed, published, or pushed by
 this project.
 
+Recent aTrust Linux packages place vendor libraries such as Boost under
+`/usr/share/sangfor/aTrust/resources/lib` and also rely on a small set of distro
+shared libraries, including `libx11-6`, `libxtst6`, `libproxy1v5`,
+`libharfbuzz0b`, and `libgl1` on Debian/Ubuntu-family systems. The initializer
+copies host-provided shared libraries into scratch or host-native runtime roots
+and fails fast if required libraries are still missing. The slim image recipe
+installs those distro libraries in the final Debian base.
+
 ## Runtime Model
 
 The supervisor is the only managed long-running process in idle state. It owns

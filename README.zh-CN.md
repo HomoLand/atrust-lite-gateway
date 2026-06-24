@@ -37,6 +37,9 @@ operator script -> Rust supervisor API -> aTrust SDK/Core/Xtunnel -> embedded SO
 - 一台 Linux gateway host，具备 systemd、iptables 和 `/dev/net/tun`。
 - 已授权访问上游深信服 aTrust Linux `.deb`。
 - 构建/安装主机上有 Rust `rustc`；或者传入已编译的 `atrust-lite-supervisor`。
+- scratch 或本机运行的 runtime root 需要构建/安装主机提供常见 aTrust 共享库依赖，
+  例如 `libx11-6`、`libxtst6`、`libproxy1v5`、`libharfbuzz0b` 和 `libgl1`。
+  host-native installer 会在 apt 系统上自动安装这些包。
 - 只有选择镜像部署时才需要 Docker。
 - 只有使用 Windows 侧操作脚本时才需要 PowerShell 和 OpenSSH。
 

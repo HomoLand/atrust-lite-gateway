@@ -39,6 +39,10 @@ operator script -> Rust supervisor API -> aTrust SDK/Core/Xtunnel -> embedded SO
 - Licensed access to the upstream Sangfor aTrust Linux `.deb`.
 - Rust `rustc` on the build/install host, unless you pass a prebuilt
   `atrust-lite-supervisor` binary.
+- For scratch or host-native runtime roots, the build/install host must provide
+  common aTrust shared-library dependencies such as `libx11-6`, `libxtst6`,
+  `libproxy1v5`, `libharfbuzz0b`, and `libgl1`. The host-native installer
+  installs these automatically on apt-based systems.
 - Docker only if you choose the image deployment path.
 - PowerShell and OpenSSH only if you use the Windows-side operator scripts.
 

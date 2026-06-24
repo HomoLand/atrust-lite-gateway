@@ -13,6 +13,7 @@ Options:
   --sha256 <hex>               Expected upstream deb SHA-256.
   --supervisor-bin <path>      Use an existing atrust-lite-supervisor binary.
   --runtime-env <path>         Host runtime env file. Default: /etc/atrust-vpn/runtime.env.
+  --skip-runtime-deps          Do not install common distro shared libraries.
   --no-start                   Install units but do not start them.
 
 This installs only open aTrust Lite glue plus locally extracted licensed aTrust
@@ -42,6 +43,7 @@ ATRUST_URL=""
 SHA256=""
 ACCEPT_ARGS=()
 SUPERVISOR_BIN=""
+INSTALL_RUNTIME_DEPS=1
 START_UNITS=1
 
 while [[ $# -gt 0 ]]; do
@@ -85,6 +87,10 @@ while [[ $# -gt 0 ]]; do
       SUPERVISOR_BIN="$2"
       shift 2
       ;;
+    --skip-runtime-deps)
+      INSTALL_RUNTIME_DEPS=0
+      shift
+      ;;
     --no-start)
       START_UNITS=0
       shift
@@ -104,6 +110,22 @@ need_cmd ldd
 need_cmd readlink
 need_cmd systemctl
 
+install_runtime_deps() {
+  [[ "${INSTALL_RUNTIME_DEPS}" == "1" ]] || return 0
+  if ! command -v apt-get >/dev/null 2>&1; then
+    echo "install-host-native: apt-get not found; skipping runtime dependency install" >&2
+    return 0
+  fi
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update
+  apt-get install -y --no-install-recommends \
+    libgl1 \
+    libharfbuzz0b \
+    libproxy1v5 \
+    libx11-6 \
+    libxtst6
+}
+
 init_args=(--output-root "${HOST_ROOT}")
 if [[ -n "${ATRUST_DEB}" ]]; then
   init_args+=(--atrust-deb "${ATRUST_DEB}")
@@ -117,6 +139,7 @@ fi
 init_args+=("${ACCEPT_ARGS[@]}")
 
 systemctl stop atrust-lite-host.service >/dev/null 2>&1 || true
+install_runtime_deps
 bash "${SCRIPT_DIR}/init-atrust-runtime.sh" "${init_args[@]}"
 
 copy_dep_to_root() {

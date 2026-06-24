@@ -131,6 +131,8 @@ Assert-Contains $readme "--accept-upstream-license" `
   "README must require explicit upstream license acknowledgement"
 Assert-Contains $readme "Host-Native Install" `
   "README must document the non-Docker install path"
+Assert-Contains $readme "libx11-6" `
+  "README must document common distro shared-library dependencies"
 Assert-Contains $readmeZh "README.md" `
   "Chinese README must link back to the English README"
 Assert-Contains $readmeZh "--accept-upstream-license" `
@@ -141,6 +143,8 @@ Assert-Contains $design "COPY atrust-lite-root/ /" `
   "design doc must describe local Docker build context"
 Assert-Contains $design "Host-Native Mode" `
   "design doc must describe host-native mode"
+Assert-Contains $design "resources/lib" `
+  "design doc must include the aTrust resources/lib runtime path"
 Assert-NotContains $readme "microsocks" `
   "README must not document the removed microsocks dependency"
 
@@ -162,6 +166,12 @@ Assert-Contains $initRuntime "xtables-echook-multi" `
   "initializer must create iptables hook glue"
 Assert-Contains $initRuntime "sysctl-hook" `
   "initializer must create sysctl hook glue"
+Assert-Contains $initRuntime "--skip-dependency-check" `
+  "initializer must allow slim packaging to defer distro dependency checks"
+Assert-Contains $initRuntime "missing shared libraries after extraction" `
+  "initializer must fail fast when extracted runtime dependencies are incomplete"
+Assert-Contains $initRuntime "resources/lib" `
+  "initializer must include aTrust resources/lib when checking runtime dependencies"
 
 Assert-Contains $buildImageSh "init-atrust-runtime.sh" `
   "local image build must call the local initializer"
@@ -173,6 +183,8 @@ Assert-Contains $buildImageSh "rustc --edition=2021" `
   "local image build must compile the Rust supervisor"
 Assert-Contains $buildImageSh "atrust-lite-root" `
   "local image build must prepare a local runtime root"
+Assert-Contains $buildImageSh "--skip-dependency-check" `
+  "slim image build must defer dependency checks to the final Debian base"
 Assert-Contains $buildImageSh "test ! -e /usr/bin/python3" `
   "scratch image verification must reject Python"
 Assert-Contains $buildImageSh "test ! -e /usr/bin/busybox" `
@@ -197,6 +209,8 @@ Assert-Contains $scratchDockerfile "FROM scratch" `
   "scratch Dockerfile must use an empty final base"
 Assert-Contains $scratchDockerfile "COPY atrust-lite-root/ /" `
   "scratch Dockerfile must consume the locally initialized runtime root"
+Assert-Contains $scratchDockerfile "resources/lib" `
+  "scratch Dockerfile must include aTrust resources/lib in LD_LIBRARY_PATH"
 Assert-NotContains $scratchDockerfile "apt-get install" `
   "scratch Dockerfile final runtime must not install packages"
 Assert-NotContains $scratchDockerfile "FROM debian:bookworm-slim" `
@@ -208,6 +222,10 @@ Assert-Contains $slimDockerfile "FROM debian:bookworm-slim" `
   "slim Dockerfile must retain the debug-compatible final base"
 Assert-Contains $slimDockerfile "COPY atrust-lite-root/ /" `
   "slim Dockerfile must consume the locally initialized runtime root"
+Assert-Contains $slimDockerfile "libx11-6" `
+  "slim Dockerfile must install common aTrust shared-library dependencies"
+Assert-Contains $slimDockerfile "resources/lib" `
+  "slim Dockerfile must include aTrust resources/lib in LD_LIBRARY_PATH"
 Assert-Contains $slimDockerfile 'CMD ["/opt/atrust-lite/atrust-lite-supervisor", "run"]' `
   "slim Dockerfile must default to the Rust supervisor"
 Assert-NotContains $slimDockerfile "/usr/local/share/novnc" `
@@ -219,6 +237,8 @@ Assert-Contains $installHost "rustc --edition=2021" `
   "host-native installer must compile the Rust supervisor"
 Assert-Contains $installHost "ATRUST_SOCKS_GATE_MODE=host" `
   "host-native installer must configure host gate mode"
+Assert-Contains $installHost "libx11-6" `
+  "host-native installer must install common aTrust shared-library dependencies"
 Assert-Contains $installHost "atrust-lite-host.service" `
   "host-native installer must install the runtime systemd unit"
 Assert-Contains $installHost "atrust-socks-gate-sync.path" `
@@ -227,6 +247,8 @@ Assert-Contains $hostRun "chroot" `
   "host-native runner must execute the runtime in the local root"
 Assert-Contains $hostRun "mount --rbind" `
   "host-native runner must mount device and sysfs views"
+Assert-Contains $hostRun "resources/lib" `
+  "host-native runner must include aTrust resources/lib in LD_LIBRARY_PATH"
 
 Assert-Contains $deploy "rustc --edition=2021" `
   "deploy must compile the Rust supervisor"

@@ -6,7 +6,7 @@ ENV SANGFOR_ROOT=/usr/share/sangfor
 ENV VPN_ROOT=/usr/share/sangfor/aTrust
 ENV VPN_RESOURCES=/usr/share/sangfor/aTrust/resources
 ENV VPN_BIN=/usr/share/sangfor/aTrust/resources/bin
-ENV LD_LIBRARY_PATH=/usr/share/sangfor/aTrust:/usr/share/sangfor/aTrust/resources/bin
+ENV LD_LIBRARY_PATH=/usr/share/sangfor/aTrust:/usr/share/sangfor/aTrust/resources/bin:/usr/share/sangfor/aTrust/resources/lib
 
 WORKDIR /usr/share/sangfor/aTrust/resources/bin
 CMD ["/opt/atrust-lite/atrust-lite-supervisor", "run"]
