@@ -8,95 +8,19 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "atrust-lite-ops-common.ps1")
 
-function First-NonEmpty {
-  param([string[]]$Values)
-  foreach ($value in $Values) {
-    if (-not [string]::IsNullOrWhiteSpace($value)) {
-      return $value
-    }
-  }
-  return ""
-}
-
-if ([string]::IsNullOrWhiteSpace($HostName)) {
-  $HostName = First-NonEmpty @($env:ATRUST_LITE_HOST)
-}
-if ([string]::IsNullOrWhiteSpace($HostName)) {
-  throw "HostName is required. Pass -HostName or set ATRUST_LITE_HOST."
-}
-if ([string]::IsNullOrWhiteSpace($User)) {
-  $User = First-NonEmpty @($env:ATRUST_LITE_SSH_USER)
-}
-if ([string]::IsNullOrWhiteSpace($User)) {
-  $User = "root"
-}
-
-if ([string]::IsNullOrWhiteSpace($IdentityFile)) {
-  $IdentityFile = First-NonEmpty @($env:ATRUST_LITE_SSH_IDENTITY)
-}
-
-$sshArgs = @("-o", "BatchMode=yes", "-o", "ConnectTimeout=10")
-if (-not [string]::IsNullOrWhiteSpace($IdentityFile)) {
-  $sshArgs += @("-i", $IdentityFile, "-o", "IdentitiesOnly=yes")
-}
-$remote = "$User@$HostName"
-
-function Quote-ProcessArgument {
-  param([Parameter(Mandatory = $true)][string]$Value)
-  '"' + $Value.Replace('"', '\"') + '"'
-}
-
-function Invoke-RemoteBash {
-  param([Parameter(Mandatory = $true)][string]$Script)
-
-  $psi = [System.Diagnostics.ProcessStartInfo]::new()
-  $psi.FileName = "ssh"
-  $psi.Arguments = (($sshArgs + @($remote, "sudo", "-n", "bash")) | ForEach-Object { Quote-ProcessArgument $_ }) -join " "
-  $psi.RedirectStandardInput = $true
-  $psi.RedirectStandardOutput = $true
-  $psi.RedirectStandardError = $true
-  $psi.UseShellExecute = $false
-
-  $process = [System.Diagnostics.Process]::new()
-  $process.StartInfo = $psi
-  if (-not $process.Start()) {
-    throw "failed to start ssh"
-  }
-  $process.StandardInput.NewLine = "`n"
-  $process.StandardInput.Write($Script.Replace("`r`n", "`n"))
-  $process.StandardInput.Close()
-  $stdout = $process.StandardOutput.ReadToEnd()
-  $stderr = $process.StandardError.ReadToEnd()
-  $process.WaitForExit()
-
-  if ($process.ExitCode -ne 0) {
-    throw "remote bash failed with exit code $($process.ExitCode): $stderr$stdout"
-  }
-  return $stdout
-}
-
-function Assert-Text {
-  param(
-    [Parameter(Mandatory = $true)][bool]$Condition,
-    [Parameter(Mandatory = $true)][string]$Message
-  )
-  if (-not $Condition) {
-    throw $Message
-  }
-}
-
+$ssh = Resolve-AtrustLiteSsh -HostName $HostName -User $User -IdentityFile $IdentityFile
+$prelude = Get-AtrustLiteRemotePrelude
 $escapedSms = $SmsCode.Replace("'", "'\''")
+
 $remoteScript = @"
 set -euo pipefail
+$prelude
 
-container="`${ATRUST_CONTAINER_NAME:-atrust-vpn}"
-helper_env="`${ATRUST_HELPER_ENV_FILE:-/srv/atrust-vpn/root/.atrust-lite/helper.env}"
 export ATRUST_SMS_CODE='$escapedSms'
-
-token="`$(awk -F= '/^ATRUST_HELPER_TOKEN=/{print `$2}' "`${helper_env}")"
+token="`$(atrust_helper_token)"
 export ATRUST_HELPER_TOKEN="`${token}"
-export ATRUST_HELPER_PATH="/submit-sms"
 export ATRUST_HELPER_BODY="`$(python3 - <<'PY'
 import json
 import os
@@ -133,37 +57,33 @@ with urlopen(req, timeout=30) as resp:
     print(resp.read().decode())
 PY
 
+echo "== runtime-mode =="
+atrust_runtime_mode
+
 echo "== tunnel =="
-docker exec "`${container}" sh -lc 'ip -4 addr show dev utun7; ip -4 route show dev utun7 | sed -n "1,40p"'
+atrust_runtime_cmd 'ip -4 addr show dev utun7 2>/dev/null || true; ip -4 route show dev utun7 2>/dev/null | sed -n "1,40p" || true'
 
 echo "== processes =="
-docker exec "`${container}" ps -eo pid,ppid,rss,comm,args --sort=-rss | sed -n '1,25p'
+atrust_runtime_ps
 
 echo "== embedded-socks =="
 echo embedded SOCKS listener
 
 echo "== socks-gate =="
-atrust-socks-gate-sync >/dev/null
-atrust-socks-gate-sync status
+atrust_socks_gate_status
 
 echo "== stats =="
-docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}} {{.PIDs}}' "`${container}"
+atrust_runtime_stats
 "@
 
-$output = Invoke-RemoteBash $remoteScript
+$output = Invoke-AtrustLiteRemoteBash -Ssh $ssh -Script $remoteScript
 Write-Output $output
 
-$submitMatch = [regex]::Match($output, '(?s)== submit-response ==\s*(\{.*?\})\s*== status-after ==')
-Assert-Text $submitMatch.Success "could not parse submit-sms response"
-$submit = $submitMatch.Groups[1].Value | ConvertFrom-Json
-
-$statusMatch = [regex]::Match($output, '(?s)== status-after ==\s*(\{.*?\})\s*== tunnel ==')
-Assert-Text $statusMatch.Success "could not parse helper status after SMS submission"
-$status = $statusMatch.Groups[1].Value | ConvertFrom-Json
-
-$tunnelSection = [regex]::Match($output, '(?s)== tunnel ==\s*(.*?)== processes ==').Groups[1].Value
-$processSection = [regex]::Match($output, '(?s)== processes ==\s*(.*?)== embedded-socks ==').Groups[1].Value
-$socksGate = [regex]::Match($output, '(?s)== socks-gate ==\s*(.*?)== stats ==').Groups[1].Value.Trim()
+$submit = Read-JsonSection -Output $output -Start "submit-response" -End "status-after"
+$status = Read-JsonSection -Output $output -Start "status-after" -End "runtime-mode"
+$tunnelSection = Read-TextSection -Output $output -Start "tunnel" -End "processes"
+$processSection = Read-TextSection -Output $output -Start "processes" -End "embedded-socks"
+$socksGate = Read-TextSection -Output $output -Start "socks-gate" -End "stats"
 
 if ($submit.status -eq "failed" -and $submit.error -eq "sms-login-failed") {
   if ($submit.pendingSms -and $submit.pendingSmsExpiresIn -gt 0) {
@@ -179,6 +99,6 @@ Assert-Text ($tunnelSection.Contains("utun7")) "utun7 routes were not found"
 Assert-Text ($processSection.Contains("aTrustAgent --plugin plugins/aTrustCore")) "connected runtime must keep aTrustCore running"
 Assert-Text ($processSection.Contains("aTrustXtunnel-64")) "connected runtime must keep aTrustXtunnel running"
 Assert-Text (-not $processSection.Contains("microsocks")) "connected runtime must use the embedded SOCKS listener"
-Assert-Text ($socksGate.Contains("state=open") -and $socksGate.Contains("rule=absent") -and $socksGate.Contains("nat=present") -and $socksGate.Contains("forward=present")) "connected host SOCKS gate must be open with DNAT and forward present: $socksGate"
+Assert-Text (Test-AtrustGateOpen $socksGate) "connected host SOCKS gate must be open: $socksGate"
 
 Write-Host "aTrust SMS submit and connected validation passed"

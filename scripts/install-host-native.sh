@@ -188,6 +188,10 @@ if [[ ! -f "${RUNTIME_ENV_FILE}" ]]; then
 # ATRUST_BOOTSTRAP_DNS_PRIMARY=223.5.5.5
 # ATRUST_BOOTSTRAP_DNS_SECONDARY=119.29.29.29
 # ATRUST_WATCHDOG_INTERVAL_SECONDS=30
+# ATRUST_HEALTH_DNS_PROBE_HOST=internal.example.com
+# ATRUST_HEALTH_SOCKS_PROBE_HOST=internal.example.com
+# ATRUST_SOCKS_MAX_CLIENTS=128
+# ATRUST_SOCKS_IO_TIMEOUT_SECONDS=120
 EOF
   chmod 0644 "${RUNTIME_ENV_FILE}"
 fi
@@ -230,6 +234,8 @@ Restart=always
 RestartSec=3
 KillMode=control-group
 TimeoutStopSec=20s
+LimitNOFILE=65535
+TasksMax=4096
 
 [Install]
 WantedBy=multi-user.target

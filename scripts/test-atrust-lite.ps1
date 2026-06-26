@@ -40,6 +40,7 @@ $slimDockerfile = Read-RepoText "scripts\Dockerfile.slim"
 $scratchDockerfile = Read-RepoText "scripts\Dockerfile.scratch"
 $vpnRun = Read-RepoText "scripts\atrust-vpn-run.sh"
 $socksGateSync = Read-RepoText "scripts\atrust-socks-gate-sync.sh"
+$opsCommon = Read-RepoText "scripts\atrust-lite-ops-common.ps1"
 $liveCheck = Read-RepoText "scripts\check-atrust-lite-live.ps1"
 $connectLite = Read-RepoText "scripts\connect-atrust-lite.ps1"
 $disconnect = Read-RepoText "scripts\disconnect-atrust-lite.ps1"
@@ -62,6 +63,7 @@ $publicText = @(
   $scratchDockerfile,
   $vpnRun,
   $socksGateSync,
+  $opsCommon,
   $liveCheck,
   $connectLite,
   $disconnect,
@@ -204,6 +206,10 @@ Assert-Contains $buildImagePs "init-atrust-runtime.sh" `
   "PowerShell image build must upload the local initializer"
 Assert-Contains $buildImagePs "build-runtime-image.sh" `
   "PowerShell image build must run the local image builder"
+foreach ($script in @($buildImagePs, $deploy, $opsCommon)) {
+  Assert-Contains $script "IdentityAgent=none" `
+    "SSH scripts that accept IdentityFile must bypass ssh-agent for that key"
+}
 
 Assert-Contains $scratchDockerfile "FROM scratch" `
   "scratch Dockerfile must use an empty final base"
@@ -243,15 +249,31 @@ Assert-Contains $installHost "atrust-lite-host.service" `
   "host-native installer must install the runtime systemd unit"
 Assert-Contains $installHost "atrust-socks-gate-sync.path" `
   "host-native installer must install the gate path unit"
+Assert-Contains $installHost "LimitNOFILE=65535" `
+  "host-native install must raise the supervisor file descriptor limit"
+Assert-Contains $installHost "TasksMax=4096" `
+  "host-native install must raise the supervisor task limit"
 Assert-Contains $hostRun "chroot" `
   "host-native runner must execute the runtime in the local root"
 Assert-Contains $hostRun "mount --rbind" `
   "host-native runner must mount device and sysfs views"
 Assert-Contains $hostRun "resources/lib" `
   "host-native runner must include aTrust resources/lib in LD_LIBRARY_PATH"
+Assert-Contains $hostRun "ATRUST_HEALTH_SOCKS_PROBE_HOST" `
+  "host-native runner must pass data-plane health probe settings into the chroot"
+Assert-Contains $hostRun "ATRUST_SOCKS_MAX_CLIENTS" `
+  "host-native runner must pass SOCKS client limits into the chroot"
 
 Assert-Contains $deploy "rustc --edition=2021" `
   "deploy must compile the Rust supervisor"
+Assert-Contains $deploy '[string]$Mode = "Host"' `
+  "deploy must default to host-native mode"
+Assert-Contains $deploy '$Mode -eq "Docker"' `
+  "deploy must require an explicit Docker mode to start the container runner"
+Assert-Contains $deploy "/opt/atrust-lite-host-root/opt/atrust-lite/atrust-lite-supervisor" `
+  "deploy must update the host-native supervisor binary when that runtime exists"
+Assert-Contains $deploy "compiled supervisor requires GLIBC_" `
+  "deploy must reject host-native supervisor binaries that exceed the runtime root glibc"
 Assert-Contains $deploy "curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs" `
   "deploy may install the latest Rust toolchain on the target host"
 Assert-Contains $deploy "/srv/atrust-vpn/helper/atrust-sdk-helper " `
@@ -268,6 +290,10 @@ Assert-Contains $deploy "systemctl disable --now atrust-session-watchdog.service
   "deploy must stop the removed Python watchdog service"
 Assert-Contains $deploy "atrust-socks-gate-sync.path" `
   "deploy must install the host SOCKS gate path unit"
+Assert-Contains $deploy "atrust-lite-host-run.sh" `
+  "deploy must install the host-native runner"
+Assert-Contains $deploy "atrust-lite-host.service.d/limits.conf" `
+  "deploy must persist supervisor systemd resource limits"
 
 Assert-Contains $supervisor "fn dlopen" `
   "Rust supervisor must load the aTrust SDK dynamically"
@@ -285,6 +311,18 @@ Assert-Contains $supervisor 'ATRUST_PENDING_SMS_TTL_SECONDS", "300"' `
   "Rust supervisor default SMS pending window must match the five-minute aTrust code lifetime"
 Assert-Contains $supervisor "fn watchdog_tick_if_due(&mut self)" `
   "Rust supervisor must keep stale-session convergence in-process"
+Assert-Contains $supervisor "ATRUST_HEALTH_DNS_PROBE_HOST" `
+  "Rust supervisor must support an opt-in aTrust DNS data-plane health probe"
+Assert-Contains $supervisor "ATRUST_HEALTH_SOCKS_PROBE_HOST" `
+  "Rust supervisor must support an opt-in SOCKS data-plane health probe"
+Assert-Contains $supervisor "fn check_data_plane(&self)" `
+  "Rust supervisor watchdog must validate the real data plane"
+Assert-Contains $supervisor "data-plane health failed" `
+  "Rust supervisor must log data-plane health failures"
+Assert-Contains $supervisor "ACTIVE_SOCKS_CLIENTS" `
+  "Rust supervisor must cap active embedded SOCKS clients"
+Assert-Contains $supervisor "ATRUST_SOCKS_IO_TIMEOUT_SECONDS" `
+  "Rust supervisor must bound idle SOCKS relay lifetime"
 Assert-NotContains $supervisor "DEFAULT_MICROSOCKS_BIN" `
   "Rust supervisor must not depend on microsocks"
 

@@ -5,91 +5,17 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "atrust-lite-ops-common.ps1")
 
-function First-NonEmpty {
-  param([string[]]$Values)
-  foreach ($value in $Values) {
-    if (-not [string]::IsNullOrWhiteSpace($value)) {
-      return $value
-    }
-  }
-  return ""
-}
+$ssh = Resolve-AtrustLiteSsh -HostName $HostName -User $User -IdentityFile $IdentityFile
+$prelude = Get-AtrustLiteRemotePrelude
 
-if ([string]::IsNullOrWhiteSpace($HostName)) {
-  $HostName = First-NonEmpty @($env:ATRUST_LITE_HOST)
-}
-if ([string]::IsNullOrWhiteSpace($HostName)) {
-  throw "HostName is required. Pass -HostName or set ATRUST_LITE_HOST."
-}
-if ([string]::IsNullOrWhiteSpace($User)) {
-  $User = First-NonEmpty @($env:ATRUST_LITE_SSH_USER)
-}
-if ([string]::IsNullOrWhiteSpace($User)) {
-  $User = "root"
-}
-
-if ([string]::IsNullOrWhiteSpace($IdentityFile)) {
-  $IdentityFile = First-NonEmpty @($env:ATRUST_LITE_SSH_IDENTITY)
-}
-
-$sshArgs = @("-o", "BatchMode=yes", "-o", "ConnectTimeout=10")
-if (-not [string]::IsNullOrWhiteSpace($IdentityFile)) {
-  $sshArgs += @("-i", $IdentityFile, "-o", "IdentitiesOnly=yes")
-}
-$remote = "$User@$HostName"
-
-function Quote-ProcessArgument {
-  param([Parameter(Mandatory = $true)][string]$Value)
-  '"' + $Value.Replace('"', '\"') + '"'
-}
-
-function Invoke-RemoteBash {
-  param([Parameter(Mandatory = $true)][string]$Script)
-
-  $psi = [System.Diagnostics.ProcessStartInfo]::new()
-  $psi.FileName = "ssh"
-  $psi.Arguments = (($sshArgs + @($remote, "sudo", "-n", "bash")) | ForEach-Object { Quote-ProcessArgument $_ }) -join " "
-  $psi.RedirectStandardInput = $true
-  $psi.RedirectStandardOutput = $true
-  $psi.RedirectStandardError = $true
-  $psi.UseShellExecute = $false
-
-  $process = [System.Diagnostics.Process]::new()
-  $process.StartInfo = $psi
-  if (-not $process.Start()) {
-    throw "failed to start ssh"
-  }
-  $process.StandardInput.NewLine = "`n"
-  $process.StandardInput.Write($Script.Replace("`r`n", "`n"))
-  $process.StandardInput.Close()
-  $stdout = $process.StandardOutput.ReadToEnd()
-  $stderr = $process.StandardError.ReadToEnd()
-  $process.WaitForExit()
-
-  if ($process.ExitCode -ne 0) {
-    throw "remote bash failed with exit code $($process.ExitCode): $stderr$stdout"
-  }
-  return $stdout
-}
-
-function Assert-Text {
-  param(
-    [Parameter(Mandatory = $true)][bool]$Condition,
-    [Parameter(Mandatory = $true)][string]$Message
-  )
-  if (-not $Condition) {
-    throw $Message
-  }
-}
-
-$remoteScript = @'
+$remoteScript = @"
 set -euo pipefail
+$prelude
 
-container="${ATRUST_CONTAINER_NAME:-atrust-vpn}"
-helper_env="${ATRUST_HELPER_ENV_FILE:-/srv/atrust-vpn/root/.atrust-lite/helper.env}"
-token="$(awk -F= '/^ATRUST_HELPER_TOKEN=/{print $2}' "${helper_env}")"
-export ATRUST_HELPER_TOKEN="${token}"
+token="`$(atrust_helper_token)"
+export ATRUST_HELPER_TOKEN="`${token}"
 
 echo "== disconnect-response =="
 python3 - <<'PY'
@@ -120,36 +46,32 @@ with urlopen(req, timeout=30) as resp:
     print(resp.read().decode())
 PY
 
+echo "== runtime-mode =="
+atrust_runtime_mode
+
 echo "== processes =="
-docker exec "${container}" ps -eo pid,ppid,rss,comm,args --sort=-rss | sed -n '1,25p'
+atrust_runtime_ps
 
 echo "== embedded-socks =="
 echo embedded SOCKS listener
 
 echo "== socks-gate =="
-atrust-socks-gate-sync >/dev/null
-atrust-socks-gate-sync status
+atrust_socks_gate_status
 
 echo "== stats =="
-docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}} {{.PIDs}}' "${container}"
+atrust_runtime_stats
 
 echo "== runtime-package =="
-docker exec "${container}" sh -lc 'test ! -x /usr/bin/microsocks && test ! -x /opt/atrust-lite/microsocks && echo no-external-socks-binary || echo external-socks-binary-present'
-'@
+atrust_no_external_socks_binary
+"@
 
-$output = Invoke-RemoteBash $remoteScript
+$output = Invoke-AtrustLiteRemoteBash -Ssh $ssh -Script $remoteScript
 Write-Output $output
 
-$disconnectMatch = [regex]::Match($output, '(?s)== disconnect-response ==\s*(\{.*?\})\s*== status-after ==')
-Assert-Text $disconnectMatch.Success "could not parse disconnect response"
-$disconnect = $disconnectMatch.Groups[1].Value | ConvertFrom-Json
-
-$statusMatch = [regex]::Match($output, '(?s)== status-after ==\s*(\{.*?\})\s*== processes ==')
-Assert-Text $statusMatch.Success "could not parse helper status after disconnect"
-$status = $statusMatch.Groups[1].Value | ConvertFrom-Json
-
-$processSection = [regex]::Match($output, '(?s)== processes ==\s*(.*?)== embedded-socks ==').Groups[1].Value
-$socksGate = [regex]::Match($output, '(?s)== socks-gate ==\s*(.*?)== stats ==').Groups[1].Value.Trim()
+$disconnect = Read-JsonSection -Output $output -Start "disconnect-response" -End "status-after"
+$status = Read-JsonSection -Output $output -Start "status-after" -End "runtime-mode"
+$processSection = Read-TextSection -Output $output -Start "processes" -End "embedded-socks"
+$socksGate = Read-TextSection -Output $output -Start "socks-gate" -End "stats"
 
 Assert-Text ($disconnect.status -eq "disconnected") "disconnect did not return disconnected status"
 Assert-Text (-not $status.connected) "helper status after disconnect is still connected"
@@ -157,7 +79,7 @@ Assert-Text (-not $status.pendingSms) "helper status after disconnect is still p
 Assert-Text (-not $processSection.Contains("aTrustAgent --plugin plugins/aTrustCore")) "disconnect must stop aTrustCore"
 Assert-Text (-not $processSection.Contains("aTrustXtunnel-64")) "disconnect must stop aTrustXtunnel"
 Assert-Text (-not $processSection.Contains("microsocks")) "disconnect must not leave an external SOCKS process"
-Assert-Text ($socksGate.Contains("state=closed") -and $socksGate.Contains("rule=present") -and $socksGate.Contains("nat=absent") -and $socksGate.Contains("forward=reject")) "disconnect must close the host SOCKS gate and remove DNAT: $socksGate"
-Assert-Text ($output.Contains("no-external-socks-binary")) "container must use the embedded SOCKS listener"
+Assert-Text (Test-AtrustGateClosed $socksGate) "disconnect must close the host SOCKS gate: $socksGate"
+Assert-Text ($output.Contains("no-external-socks-binary")) "runtime must use the embedded SOCKS listener"
 
 Write-Host "aTrust disconnected and idle validation passed"

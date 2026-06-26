@@ -9,7 +9,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -33,6 +33,7 @@ const SIGINT: c_int = 2;
 const WNOHANG: c_int = 1;
 
 static TERMINATE: AtomicBool = AtomicBool::new(false);
+static ACTIVE_SOCKS_CLIENTS: AtomicUsize = AtomicUsize::new(0);
 
 type AtrustInitial = unsafe extern "C" fn(*const c_char) -> c_int;
 type AtrustUninitial = unsafe extern "C" fn();
@@ -79,10 +80,21 @@ struct Config {
     socks_bind: String,
     socks_gate_state_file: String,
     socks_port: u16,
+    socks_max_clients: usize,
+    socks_io_timeout_seconds: u64,
     sdk_api_log: String,
     pending_sms_ttl_seconds: i64,
     vpn_tun: String,
     watchdog_interval_seconds: u64,
+    health_failure_threshold: u32,
+    health_probe_timeout_seconds: u64,
+    health_dns_probe_host: String,
+    health_dns_query_bin: String,
+    health_dns_upstream_host: String,
+    health_dns_upstream_port: u16,
+    health_socks_probe_host: String,
+    health_socks_probe_port: u16,
+    health_socks_proxy_host: String,
 }
 
 impl Config {
@@ -103,6 +115,12 @@ impl Config {
             socks_bind: env_value("ATRUST_SOCKS_BIND", "0.0.0.0"),
             socks_gate_state_file: env_value("ATRUST_SOCKS_GATE_STATE_FILE", DEFAULT_SOCKS_GATE_STATE_FILE),
             socks_port: env_value("ATRUST_SOCKS_PORT", "1080").parse().unwrap_or(1080),
+            socks_max_clients: env_value("ATRUST_SOCKS_MAX_CLIENTS", "128")
+                .parse()
+                .unwrap_or(128),
+            socks_io_timeout_seconds: env_value("ATRUST_SOCKS_IO_TIMEOUT_SECONDS", "120")
+                .parse()
+                .unwrap_or(120),
             sdk_api_log: env_value("ATRUST_SDK_API_LOG", DEFAULT_SDK_API_LOG),
             pending_sms_ttl_seconds: env_value("ATRUST_PENDING_SMS_TTL_SECONDS", "300")
                 .parse()
@@ -111,6 +129,23 @@ impl Config {
             watchdog_interval_seconds: env_value("ATRUST_WATCHDOG_INTERVAL_SECONDS", "30")
                 .parse()
                 .unwrap_or(30),
+            health_failure_threshold: env_value("ATRUST_HEALTH_FAILURE_THRESHOLD", "3")
+                .parse()
+                .unwrap_or(3),
+            health_probe_timeout_seconds: env_value("ATRUST_HEALTH_PROBE_TIMEOUT_SECONDS", "5")
+                .parse()
+                .unwrap_or(5),
+            health_dns_probe_host: env_value("ATRUST_HEALTH_DNS_PROBE_HOST", ""),
+            health_dns_query_bin: env_value("ATRUST_HEALTH_DNS_QUERY_BIN", "/opt/atrust-lite/atrust-dns-query"),
+            health_dns_upstream_host: env_value("ATRUST_HEALTH_DNS_UPSTREAM_HOST", "198.18.255.1"),
+            health_dns_upstream_port: env_value("ATRUST_HEALTH_DNS_UPSTREAM_PORT", "53")
+                .parse()
+                .unwrap_or(53),
+            health_socks_probe_host: env_value("ATRUST_HEALTH_SOCKS_PROBE_HOST", ""),
+            health_socks_probe_port: env_value("ATRUST_HEALTH_SOCKS_PROBE_PORT", "443")
+                .parse()
+                .unwrap_or(443),
+            health_socks_proxy_host: env_value("ATRUST_HEALTH_SOCKS_PROXY_HOST", "127.0.0.1"),
         };
         cfg.load_env_file();
         if let Ok(value) = env::var("ATRUST_HELPER_TOKEN") {
@@ -166,6 +201,12 @@ impl Config {
             "ATRUST_SOCKS_BIND" => self.socks_bind = value,
             "ATRUST_SOCKS_PORT" => self.socks_port = value.parse().unwrap_or(1080),
             "ATRUST_SOCKS_GATE_STATE_FILE" => self.socks_gate_state_file = value,
+            "ATRUST_SOCKS_MAX_CLIENTS" => {
+                self.socks_max_clients = value.parse().unwrap_or(128)
+            }
+            "ATRUST_SOCKS_IO_TIMEOUT_SECONDS" => {
+                self.socks_io_timeout_seconds = value.parse().unwrap_or(120)
+            }
             "ATRUST_SDK_API_LOG" => self.sdk_api_log = value,
             "ATRUST_PENDING_SMS_TTL_SECONDS" => {
                 self.pending_sms_ttl_seconds = value.parse().unwrap_or(300)
@@ -173,6 +214,23 @@ impl Config {
             "ATRUST_WATCHDOG_INTERVAL_SECONDS" => {
                 self.watchdog_interval_seconds = value.parse().unwrap_or(30)
             }
+            "ATRUST_HEALTH_FAILURE_THRESHOLD" => {
+                self.health_failure_threshold = value.parse().unwrap_or(3)
+            }
+            "ATRUST_HEALTH_PROBE_TIMEOUT_SECONDS" => {
+                self.health_probe_timeout_seconds = value.parse().unwrap_or(5)
+            }
+            "ATRUST_HEALTH_DNS_PROBE_HOST" => self.health_dns_probe_host = value,
+            "ATRUST_HEALTH_DNS_QUERY_BIN" => self.health_dns_query_bin = value,
+            "ATRUST_HEALTH_DNS_UPSTREAM_HOST" => self.health_dns_upstream_host = value,
+            "ATRUST_HEALTH_DNS_UPSTREAM_PORT" => {
+                self.health_dns_upstream_port = value.parse().unwrap_or(53)
+            }
+            "ATRUST_HEALTH_SOCKS_PROBE_HOST" => self.health_socks_probe_host = value,
+            "ATRUST_HEALTH_SOCKS_PROBE_PORT" => {
+                self.health_socks_probe_port = value.parse().unwrap_or(443)
+            }
+            "ATRUST_HEALTH_SOCKS_PROXY_HOST" => self.health_socks_proxy_host = value,
             _ => {}
         }
     }
@@ -286,7 +344,12 @@ struct SocksServer {
 }
 
 impl SocksServer {
-    fn start(bind_addr: &str, port: u16) -> Result<Self, String> {
+    fn start(
+        bind_addr: &str,
+        port: u16,
+        max_clients: usize,
+        io_timeout_seconds: u64,
+    ) -> Result<Self, String> {
         let bind = format!("{}:{}", bind_addr, port);
         let listener = TcpListener::bind(&bind).map_err(|err| format!("bind {} failed: {}", bind, err))?;
         listener
@@ -294,7 +357,9 @@ impl SocksServer {
             .map_err(|err| format!("set nonblocking {} failed: {}", bind, err))?;
         let running = Arc::new(AtomicBool::new(true));
         let accept_running = Arc::clone(&running);
-        let handle = thread::spawn(move || socks_accept_loop(listener, accept_running));
+        let handle = thread::spawn(move || {
+            socks_accept_loop(listener, accept_running, max_clients, io_timeout_seconds)
+        });
         Ok(Self {
             running,
             handle: Some(handle),
@@ -336,6 +401,7 @@ struct Supervisor {
     sdk: Option<Sdk>,
     socks: Option<SocksServer>,
     last_watchdog: Instant,
+    health_failures: u32,
 }
 
 impl Supervisor {
@@ -346,6 +412,7 @@ impl Supervisor {
             sdk: None,
             socks: None,
             last_watchdog: Instant::now(),
+            health_failures: 0,
         })
     }
 
@@ -880,7 +947,12 @@ impl Supervisor {
         }
         kill_matching_processes("/opt/atrust-lite/microsocks");
         kill_matching_processes("/usr/bin/microsocks");
-        match SocksServer::start(&self.cfg.socks_bind, self.cfg.socks_port) {
+        match SocksServer::start(
+            &self.cfg.socks_bind,
+            self.cfg.socks_port,
+            self.cfg.socks_max_clients,
+            self.cfg.socks_io_timeout_seconds,
+        ) {
             Ok(socks) => self.socks = Some(socks),
             Err(_) => {
                 self.write_socks_gate_state("closed");
@@ -983,9 +1055,28 @@ impl Supervisor {
         let status = self.sdk_status();
         if status.connected {
             let _ = self.ensure_socks_proxy();
-            self.write_socks_gate_state("open");
+            match self.check_data_plane() {
+                Ok(()) => {
+                    if self.health_failures > 0 {
+                        eprintln!("data-plane health recovered after {} failed check(s)", self.health_failures);
+                    }
+                    self.health_failures = 0;
+                    self.write_socks_gate_state("open");
+                }
+                Err(err) => {
+                    self.health_failures = self.health_failures.saturating_add(1);
+                    eprintln!(
+                        "data-plane health failed ({}/{}): {}",
+                        self.health_failures, self.cfg.health_failure_threshold, err
+                    );
+                    if self.health_failures >= self.cfg.health_failure_threshold.max(1) {
+                        self.recover_data_plane(&err);
+                    }
+                }
+            }
             return;
         }
+        self.health_failures = 0;
         if status.pending_sms {
             self.write_socks_gate_state("closed");
             return;
@@ -999,6 +1090,123 @@ impl Supervisor {
             self.stop_core();
             self.reset_socks_proxy();
         }
+    }
+
+    fn check_data_plane(&self) -> Result<(), String> {
+        if self.cfg.health_dns_probe_host.is_empty() && self.cfg.health_socks_probe_host.is_empty() {
+            return Ok(());
+        }
+        if !self.tunnel_device_ready() {
+            return Err(format!("{} is not ready", self.cfg.vpn_tun));
+        }
+        if !self.cfg.health_dns_probe_host.is_empty() {
+            self.probe_atrust_dns(&self.cfg.health_dns_probe_host)?;
+        }
+        if !self.cfg.health_socks_probe_host.is_empty() {
+            self.probe_socks_connect(
+                &self.cfg.health_socks_probe_host,
+                self.cfg.health_socks_probe_port,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn recover_data_plane(&mut self, reason: &str) {
+        eprintln!("data-plane health exceeded threshold; resetting xtunnel and socks: {}", reason);
+        self.write_socks_gate_state("closed");
+        self.reset_socks_proxy();
+        self.stop_xtunnel();
+        thread::sleep(Duration::from_secs(2));
+        let xtunnel = self.ensure_xtunnel_started();
+        let status = self.wait_for_connected();
+        if status.connected && self.check_data_plane().is_ok() {
+            self.health_failures = 0;
+            let _ = self.ensure_socks_proxy();
+            self.write_socks_gate_state("open");
+            eprintln!("data-plane health recovered after xtunnel reset ({})", xtunnel);
+        } else {
+            self.write_socks_gate_state("closed");
+            eprintln!("data-plane health is still unhealthy after xtunnel reset ({})", xtunnel);
+        }
+    }
+
+    fn probe_atrust_dns(&self, host: &str) -> Result<(), String> {
+        if !Path::new(&self.cfg.health_dns_query_bin).exists() {
+            return Err(format!("DNS probe binary missing: {}", self.cfg.health_dns_query_bin));
+        }
+        let upstream_port = self.cfg.health_dns_upstream_port.to_string();
+        let timeout = self.cfg.health_probe_timeout_seconds.max(1).to_string();
+        let output = Command::new(&self.cfg.health_dns_query_bin)
+            .arg(host)
+            .arg(&self.cfg.health_dns_upstream_host)
+            .arg(upstream_port)
+            .arg(timeout)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|err| format!("DNS probe failed to start: {}", err))?;
+        if !output.status.success() {
+            return Err(format!("DNS probe for {} exited with {}", host, output.status));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if !contains_ipv4_literal(&stdout) {
+            return Err(format!("DNS probe for {} returned no IPv4 address", host));
+        }
+        Ok(())
+    }
+
+    fn probe_socks_connect(&self, host: &str, port: u16) -> Result<(), String> {
+        let proxy = format!("{}:{}", self.cfg.health_socks_proxy_host, self.cfg.socks_port);
+        let timeout = Duration::from_secs(self.cfg.health_probe_timeout_seconds.max(1));
+        let mut last_err = None;
+        for addr in proxy
+            .to_socket_addrs()
+            .map_err(|err| format!("SOCKS probe proxy address {} failed: {}", proxy, err))?
+        {
+            match TcpStream::connect_timeout(&addr, timeout) {
+                Ok(mut stream) => {
+                    let _ = stream.set_read_timeout(Some(timeout));
+                    let _ = stream.set_write_timeout(Some(timeout));
+                    stream
+                        .write_all(&[0x05, 0x01, 0x00])
+                        .map_err(|err| format!("SOCKS probe greeting write failed: {}", err))?;
+                    let mut greeting = [0u8; 2];
+                    stream
+                        .read_exact(&mut greeting)
+                        .map_err(|err| format!("SOCKS probe greeting read failed: {}", err))?;
+                    if greeting != [0x05, 0x00] {
+                        return Err(format!("SOCKS probe rejected method: {:02x?}", greeting));
+                    }
+                    let host_bytes = host.as_bytes();
+                    if host_bytes.len() > u8::MAX as usize {
+                        return Err(format!("SOCKS probe host is too long: {}", host));
+                    }
+                    let mut request = Vec::with_capacity(7 + host_bytes.len());
+                    request.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host_bytes.len() as u8]);
+                    request.extend_from_slice(host_bytes);
+                    request.extend_from_slice(&port.to_be_bytes());
+                    stream
+                        .write_all(&request)
+                        .map_err(|err| format!("SOCKS probe request write failed: {}", err))?;
+                    let mut reply = [0u8; 10];
+                    stream
+                        .read_exact(&mut reply)
+                        .map_err(|err| format!("SOCKS probe reply read failed: {}", err))?;
+                    if reply[0] == 0x05 && reply[1] == 0x00 {
+                        return Ok(());
+                    }
+                    return Err(format!("SOCKS probe connect to {}:{} returned code {}", host, port, reply[1]));
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(format!(
+            "SOCKS probe could not connect to proxy {}: {}",
+            proxy,
+            last_err
+                .map(|err| err.to_string())
+                .unwrap_or_else(|| "no proxy address".to_string())
+        ))
     }
 
     fn tunnel_device_ready(&self) -> bool {
@@ -1317,6 +1525,12 @@ fn json_bool(value: bool) -> &'static str {
     if value { "true" } else { "false" }
 }
 
+fn contains_ipv4_literal(value: &str) -> bool {
+    value
+        .split(|ch: char| !(ch.is_ascii_digit() || ch == '.'))
+        .any(|part| part.parse::<Ipv4Addr>().is_ok())
+}
+
 fn dl_error() -> String {
     let ptr = unsafe { dlerror() };
     if ptr.is_null() {
@@ -1428,15 +1642,36 @@ fn open_null() -> Stdio {
         .unwrap_or_else(|_| Stdio::null())
 }
 
-fn socks_accept_loop(listener: TcpListener, running: Arc<AtomicBool>) {
+struct ActiveSocksClient;
+
+impl Drop for ActiveSocksClient {
+    fn drop(&mut self) {
+        ACTIVE_SOCKS_CLIENTS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn socks_accept_loop(
+    listener: TcpListener,
+    running: Arc<AtomicBool>,
+    max_clients: usize,
+    io_timeout_seconds: u64,
+) {
     while running.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
                 if !running.load(Ordering::SeqCst) {
                     break;
                 }
+                let active = ACTIVE_SOCKS_CLIENTS.fetch_add(1, Ordering::SeqCst);
+                if max_clients > 0 && active >= max_clients {
+                    ACTIVE_SOCKS_CLIENTS.fetch_sub(1, Ordering::SeqCst);
+                    eprintln!("socks client rejected: max clients {} reached", max_clients);
+                    let _ = stream.shutdown(Shutdown::Both);
+                    continue;
+                }
                 thread::spawn(move || {
-                    if let Err(err) = handle_socks_client(stream) {
+                    let _active = ActiveSocksClient;
+                    if let Err(err) = handle_socks_client(stream, io_timeout_seconds) {
                         eprintln!("socks client failed: {}", err);
                     }
                 });
@@ -1452,9 +1687,10 @@ fn socks_accept_loop(listener: TcpListener, running: Arc<AtomicBool>) {
     }
 }
 
-fn handle_socks_client(mut client: TcpStream) -> io::Result<()> {
-    let _ = client.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = client.set_write_timeout(Some(Duration::from_secs(30)));
+fn handle_socks_client(mut client: TcpStream, io_timeout_seconds: u64) -> io::Result<()> {
+    let io_timeout = Duration::from_secs(io_timeout_seconds.max(5));
+    let _ = client.set_read_timeout(Some(io_timeout));
+    let _ = client.set_write_timeout(Some(io_timeout));
 
     let mut hello = [0u8; 2];
     client.read_exact(&mut hello)?;
@@ -1520,7 +1756,7 @@ fn handle_socks_client(mut client: TcpStream) -> io::Result<()> {
         }
     };
     write_socks_reply(&mut client, 0x00)?;
-    relay_tcp(client, remote)
+    relay_tcp(client, remote, io_timeout)
 }
 
 fn connect_target(host: &str, port: u16) -> io::Result<TcpStream> {
@@ -1548,16 +1784,22 @@ fn write_socks_reply(stream: &mut TcpStream, code: u8) -> io::Result<()> {
     stream.write_all(&[0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
 }
 
-fn relay_tcp(mut client: TcpStream, mut remote: TcpStream) -> io::Result<()> {
+fn relay_tcp(mut client: TcpStream, mut remote: TcpStream, io_timeout: Duration) -> io::Result<()> {
+    let _ = client.set_read_timeout(Some(io_timeout));
+    let _ = client.set_write_timeout(Some(io_timeout));
+    let _ = remote.set_read_timeout(Some(io_timeout));
+    let _ = remote.set_write_timeout(Some(io_timeout));
     let mut client_read = client.try_clone()?;
     let mut remote_write = remote.try_clone()?;
+    let _ = client_read.set_read_timeout(Some(io_timeout));
+    let _ = remote_write.set_write_timeout(Some(io_timeout));
     let upstream = thread::spawn(move || {
         let _ = io::copy(&mut client_read, &mut remote_write);
-        let _ = remote_write.shutdown(Shutdown::Write);
+        let _ = remote_write.shutdown(Shutdown::Both);
     });
     let downstream = thread::spawn(move || {
         let _ = io::copy(&mut remote, &mut client);
-        let _ = client.shutdown(Shutdown::Write);
+        let _ = client.shutdown(Shutdown::Both);
     });
     let _ = upstream.join();
     let _ = downstream.join();

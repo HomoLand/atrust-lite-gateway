@@ -67,7 +67,7 @@ $scriptDir = Join-Path $repoRoot "scripts"
 $remote = "$User@$HostName"
 $sshOptions = @("-o", "BatchMode=yes", "-o", "ConnectTimeout=10")
 if (-not [string]::IsNullOrWhiteSpace($IdentityFile)) {
-  $sshOptions += @("-i", $IdentityFile, "-o", "IdentitiesOnly=yes")
+  $sshOptions += @("-o", "IdentityAgent=none", "-i", $IdentityFile, "-o", "IdentitiesOnly=yes")
 }
 
 $remoteBase = "/tmp/atrust-lite-build-$([Guid]::NewGuid().ToString('N'))"

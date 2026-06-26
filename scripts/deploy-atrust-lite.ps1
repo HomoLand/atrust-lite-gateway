@@ -2,6 +2,8 @@ param(
   [string]$HostName = "",
   [string]$User = "",
   [string]$IdentityFile = "",
+  [ValidateSet("Host", "Docker")]
+  [string]$Mode = "Host",
   [switch]$Recreate
 )
 
@@ -38,11 +40,12 @@ if ([string]::IsNullOrWhiteSpace($IdentityFile)) {
 }
 $sshOptions = @("-o", "BatchMode=yes", "-o", "ConnectTimeout=10")
 if (-not [string]::IsNullOrWhiteSpace($IdentityFile)) {
-  $sshOptions += @("-i", $IdentityFile, "-o", "IdentitiesOnly=yes")
+  $sshOptions += @("-o", "IdentityAgent=none", "-i", $IdentityFile, "-o", "IdentitiesOnly=yes")
 }
 
 $files = @(
   "atrust-lite-supervisor.rs",
+  "atrust-lite-host-run.sh",
   "atrust-vpn-run.sh",
   "atrust-socks-gate-sync.sh"
 ) | ForEach-Object { Join-Path $scriptDir $_ }
@@ -51,6 +54,7 @@ $files = @(
 
 $remoteFiles = @(
   "/tmp/atrust-lite-supervisor.rs",
+  "/tmp/atrust-lite-host-run.sh",
   "/tmp/atrust-vpn-run.sh",
   "/tmp/atrust-socks-gate-sync.sh"
 ) -join " "
@@ -58,16 +62,20 @@ $remoteFiles = @(
 $commands = @(
   "set -e",
   "perl -pi -e 's/\r$//' $remoteFiles",
-  "bash -n /tmp/atrust-vpn-run.sh /tmp/atrust-socks-gate-sync.sh",
+  "bash -n /tmp/atrust-lite-host-run.sh /tmp/atrust-vpn-run.sh /tmp/atrust-socks-gate-sync.sh",
   "sudo -n install -d -m 0755 /srv/atrust-vpn/helper",
-  "bash -lc 'set -e; if ! command -v rustc >/dev/null 2>&1; then if [ -x ""$HOME/.cargo/bin/rustc"" ]; then export PATH=""$HOME/.cargo/bin:$PATH""; else curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path >/dev/null; . ""$HOME/.cargo/env""; fi; fi; rustc --version; rustc --edition=2021 -C opt-level=z -C strip=symbols -o /tmp/atrust-lite-supervisor.new /tmp/atrust-lite-supervisor.rs; sudo -n install -m 0755 /tmp/atrust-lite-supervisor.new /srv/atrust-vpn/helper/atrust-lite-supervisor'",
+  'bash -lc ''set -e; if ! command -v rustc >/dev/null 2>&1; then if [ -x "$HOME/.cargo/bin/rustc" ]; then export PATH="$HOME/.cargo/bin:$PATH"; else curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path >/dev/null; . "$HOME/.cargo/env"; fi; fi; rustc --version; rustc --edition=2021 -C opt-level=z -C strip=symbols -o /tmp/atrust-lite-supervisor.new /tmp/atrust-lite-supervisor.rs; sudo -n install -m 0755 /tmp/atrust-lite-supervisor.new /srv/atrust-vpn/helper/atrust-lite-supervisor''',
+  'sudo -n bash -lc ''if [ -d /opt/atrust-lite-host-root/opt/atrust-lite ]; then bin_req=$(strings /tmp/atrust-lite-supervisor.new | sed -n "s/^GLIBC_//p" | sort -V | tail -1); root_max=$(strings /opt/atrust-lite-host-root/usr/lib/x86_64-linux-gnu/libc.so.6 2>/dev/null | sed -n "s/^GLIBC_//p" | sort -V | tail -1); if [ -z "$bin_req" ] || [ -z "$root_max" ] || dpkg --compare-versions "$bin_req" le "$root_max"; then install -m 0755 /tmp/atrust-lite-supervisor.new /opt/atrust-lite-host-root/opt/atrust-lite/atrust-lite-supervisor; else echo "compiled supervisor requires GLIBC_${bin_req} but host runtime root provides GLIBC_${root_max}; rebuild with a compatible toolchain or pass a compatible binary to install-host-native.sh --supervisor-bin" >&2; exit 1; fi; fi''',
   "sudo -n rm -f /srv/atrust-vpn/helper/atrust-lite-runtime.sh /srv/atrust-vpn/helper/start-helper.sh /srv/atrust-vpn/helper/atrust-sdk-helper /srv/atrust-vpn/helper/atrust-sdk-helper.new /srv/atrust-vpn/helper/atrust-sdk-helper.c /srv/atrust-vpn/helper/atrust-sdk-helper.py /srv/atrust-vpn/helper/atrust-socks-proxy.py /srv/atrust-vpn/helper/microsocks /srv/atrust-vpn/helper/microsocks.new /srv/atrust-vpn/helper/atrust-lite-supervisor.rs /srv/atrust-vpn/helper/*.bak-*",
+  "sudo -n install -m 0755 /tmp/atrust-lite-host-run.sh /usr/local/sbin/atrust-lite-host-run",
   "sudo -n install -m 0755 /tmp/atrust-vpn-run.sh /usr/local/sbin/atrust-vpn-run",
   "sudo -n install -m 0755 /tmp/atrust-socks-gate-sync.sh /usr/local/sbin/atrust-socks-gate-sync",
   "sudo -n systemctl disable --now atrust-session-watchdog.service >/dev/null 2>&1 || true",
   "sudo -n rm -f /usr/local/sbin/atrust-session-watchdog /etc/systemd/system/atrust-session-watchdog.service",
   "sudo -n mkdir -p /etc/atrust-vpn",
   'sudo -n bash -lc ''test -f /etc/atrust-vpn/runtime.env || printf "# SDK-only aTrust runtime; optional non-secret bootstrap/proxy overrides go here\n" > /etc/atrust-vpn/runtime.env''',
+  "sudo -n mkdir -p /etc/systemd/system/atrust-lite-host.service.d",
+  "printf '%s\n' '[Service]' 'LimitNOFILE=65535' 'TasksMax=4096' | sudo -n tee /etc/systemd/system/atrust-lite-host.service.d/limits.conf >/dev/null",
   "sudo -n mkdir -p /srv/atrust-vpn/root/.atrust-lite",
   'sudo -n bash -lc ''test -f /srv/atrust-vpn/root/.atrust-lite/socks-gate.state || printf "closed\n" > /srv/atrust-vpn/root/.atrust-lite/socks-gate.state''',
   "printf '%s\n' '[Unit]' 'Description=Synchronize aTrust SOCKS host gate' '' '[Service]' 'Type=oneshot' 'ExecStart=/usr/local/sbin/atrust-socks-gate-sync' | sudo -n tee /etc/systemd/system/atrust-socks-gate-sync.service >/dev/null",
@@ -77,12 +85,19 @@ $commands = @(
   "sudo -n systemctl start atrust-socks-gate-sync.service"
 )
 
-if ($Recreate) {
-  $commands += "sudo -n docker rm -f atrust-vpn >/dev/null 2>&1 || true"
-  $commands += "printf 'closed\n' | sudo -n tee /srv/atrust-vpn/root/.atrust-lite/socks-gate.state >/dev/null"
+if ($Mode -eq "Docker") {
+  if ($Recreate) {
+    $commands += "sudo -n docker rm -f atrust-vpn >/dev/null 2>&1 || true"
+    $commands += "printf 'closed\n' | sudo -n tee /srv/atrust-vpn/root/.atrust-lite/socks-gate.state >/dev/null"
+  }
+  $commands += "sudo -n /usr/local/sbin/atrust-vpn-run"
+} else {
+  if ($Recreate) {
+    $commands += "sudo -n systemctl stop atrust-lite-host.service >/dev/null 2>&1 || true"
+    $commands += "printf 'closed\n' | sudo -n tee /srv/atrust-vpn/root/.atrust-lite/socks-gate.state >/dev/null"
+  }
+  $commands += "sudo -n bash -lc 'systemctl list-unit-files atrust-lite-host.service >/dev/null 2>&1 || { echo ""host-native unit is not installed; run scripts/install-host-native.sh first"" >&2; exit 1; }; systemctl restart atrust-lite-host.service'"
 }
-
-$commands += "sudo -n /usr/local/sbin/atrust-vpn-run"
 $commands += "sudo -n /usr/local/sbin/atrust-socks-gate-sync >/dev/null"
 
 & ssh @sshOptions $remote ($commands -join " && ")
