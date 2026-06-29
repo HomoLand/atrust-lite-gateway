@@ -94,6 +94,10 @@ switch ($Expect) {
   }
   "Connected" {
     Assert-Text ($status.connected) "expected connected=true"
+    if ($status.PSObject.Properties.Name -contains "dataPlane" -and $status.dataPlane.enabled) {
+      Assert-Text ($status.dataPlane.status -eq "healthy") "expected healthy data plane, got $($status.dataPlane.status): $($status.dataPlane.lastError)"
+      Assert-Text ($status.dataPlane.lastOk -gt 0) "connected data plane must report lastOk"
+    }
     Assert-Text ($processSection.Contains("aTrustAgent --plugin plugins/aTrustCore")) "connected runtime should have aTrustCore running"
     Assert-Text ($processSection.Contains("aTrustXtunnel-64")) "connected runtime should have aTrustXtunnel running"
     Assert-Text (-not $processSection.Contains("microsocks")) "connected runtime should use the embedded SOCKS listener, not an external SOCKS process"

@@ -103,7 +103,7 @@ forward_reject_present() {
 
 status() {
   local target_ip input_rule nat_rule forward_rule jump_rule rule
-  target_ip="$(container_ip)"
+  target_ip=""
   input_rule="absent"
   nat_rule="absent"
   forward_rule="absent"
@@ -111,13 +111,16 @@ status() {
   rule="absent"
 
   input_reject_present && input_rule="present"
-  nat_target_present "${target_ip}" && nat_rule="present"
-  if forward_accept_present "${target_ip}"; then
-    forward_rule="present"
-  elif forward_reject_present; then
-    forward_rule="reject"
+  if [[ "${MODE}" != "host" ]]; then
+    target_ip="$(container_ip)"
+    nat_target_present "${target_ip}" && nat_rule="present"
+    if forward_accept_present "${target_ip}"; then
+      forward_rule="present"
+    elif forward_reject_present; then
+      forward_rule="reject"
+    fi
+    filter_jump_present && jump_rule="present"
   fi
-  filter_jump_present && jump_rule="present"
   [[ "${input_rule}" == "present" ]] && rule="present"
 
   echo "mode=${MODE} state=${state} rule=${rule} input=${input_rule} nat=${nat_rule} forward=${forward_rule} jump=${jump_rule} port=${PORT} target=${target_ip:-none}"

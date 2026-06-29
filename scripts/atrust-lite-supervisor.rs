@@ -402,6 +402,10 @@ struct Supervisor {
     socks: Option<SocksServer>,
     last_watchdog: Instant,
     health_failures: u32,
+    data_plane_healthy: bool,
+    data_plane_last_error: String,
+    data_plane_last_checked: u64,
+    data_plane_last_ok: u64,
 }
 
 impl Supervisor {
@@ -413,6 +417,10 @@ impl Supervisor {
             socks: None,
             last_watchdog: Instant::now(),
             health_failures: 0,
+            data_plane_healthy: false,
+            data_plane_last_error: String::new(),
+            data_plane_last_checked: 0,
+            data_plane_last_ok: 0,
         })
     }
 
@@ -454,6 +462,38 @@ impl Supervisor {
 
     fn reload_env_file(&mut self) {
         self.cfg.load_env_file();
+    }
+
+    fn data_plane_probe_enabled(&self) -> bool {
+        !self.cfg.health_dns_probe_host.is_empty() || !self.cfg.health_socks_probe_host.is_empty()
+    }
+
+    fn mark_data_plane_ok(&mut self) {
+        let now = unix_time();
+        self.data_plane_healthy = true;
+        self.data_plane_last_error.clear();
+        self.data_plane_last_checked = now;
+        self.data_plane_last_ok = now;
+    }
+
+    fn mark_data_plane_failed(&mut self, err: &str) {
+        self.data_plane_healthy = false;
+        self.data_plane_last_error = err.to_string();
+        self.data_plane_last_checked = unix_time();
+    }
+
+    fn check_and_record_data_plane(&mut self) -> Result<(), String> {
+        let result = self.check_data_plane();
+        match result {
+            Ok(()) => {
+                self.mark_data_plane_ok();
+                Ok(())
+            }
+            Err(err) => {
+                self.mark_data_plane_failed(&err);
+                Err(err)
+            }
+        }
     }
 
     fn expire_pending_sms_if_needed(&mut self) {
@@ -817,17 +857,70 @@ impl Supervisor {
 
     fn status_json(&mut self, status: &Status) -> String {
         let ttl = self.pending_sms_time_remaining();
+        if status.connected && self.data_plane_probe_enabled() {
+            match self.check_and_record_data_plane() {
+                Ok(()) => {
+                    self.health_failures = 0;
+                    self.write_socks_gate_state("open");
+                }
+                Err(err) => {
+                    self.health_failures = self.health_failures.saturating_add(1);
+                    self.write_socks_gate_state("closed");
+                    eprintln!("data-plane health failed during status refresh: {}", err);
+                }
+            }
+        } else if !status.connected {
+            self.data_plane_healthy = false;
+        }
+        let probes_enabled = self.data_plane_probe_enabled();
+        let data_plane_status = if !probes_enabled {
+            "disabled"
+        } else if !status.connected {
+            "down"
+        } else if self.data_plane_last_checked == 0 {
+            "unknown"
+        } else if self.data_plane_healthy {
+            "healthy"
+        } else {
+            "unhealthy"
+        };
+        let usable_connected = status.connected && data_plane_status != "unhealthy";
+        let lifecycle_status = if status.connected && data_plane_status == "unhealthy" {
+            "degraded"
+        } else if status.connected {
+            "connected"
+        } else {
+            "disconnected"
+        };
+        let message = if lifecycle_status == "degraded" {
+            "aTrust SDK connected but data plane is unhealthy"
+        } else if status.connected {
+            "aTrust connected"
+        } else {
+            "aTrust disconnected"
+        };
         format!(
             "{{\"status\":\"{}\",\"message\":\"{}\",\"sdkCode\":{},\"connected\":{},\
-             \"pendingSms\":{},\"pendingSmsExpiresIn\":{},\"userStatus\":{},\"tunnelStatus\":{}}}",
-            if status.connected { "connected" } else { "disconnected" },
-            if status.connected { "aTrust connected" } else { "aTrust disconnected" },
+             \"sdkConnected\":{},\"pendingSms\":{},\"pendingSmsExpiresIn\":{},\
+             \"userStatus\":{},\"tunnelStatus\":{},\
+             \"dataPlane\":{{\"enabled\":{},\"status\":\"{}\",\"healthy\":{},\
+             \"lastChecked\":{},\"lastOk\":{},\"failureCount\":{},\"lastError\":\"{}\"}}}}",
+            lifecycle_status,
+            message,
             status.sdk_code,
+            json_bool(usable_connected),
             json_bool(status.connected),
             json_bool(status.pending_sms),
             ttl,
             status.user_status,
-            status.tunnel_status
+            status.tunnel_status,
+            json_bool(probes_enabled),
+            data_plane_status,
+            json_bool(data_plane_status == "healthy" || data_plane_status == "disabled"),
+            self.data_plane_last_checked,
+            self.data_plane_last_ok,
+            self.health_failures,
+            json_escape(&self.data_plane_last_error)
         )
     }
 
@@ -1055,7 +1148,7 @@ impl Supervisor {
         let status = self.sdk_status();
         if status.connected {
             let _ = self.ensure_socks_proxy();
-            match self.check_data_plane() {
+            match self.check_and_record_data_plane() {
                 Ok(()) => {
                     if self.health_failures > 0 {
                         eprintln!("data-plane health recovered after {} failed check(s)", self.health_failures);
@@ -1119,11 +1212,22 @@ impl Supervisor {
         thread::sleep(Duration::from_secs(2));
         let xtunnel = self.ensure_xtunnel_started();
         let status = self.wait_for_connected();
-        if status.connected && self.check_data_plane().is_ok() {
-            self.health_failures = 0;
-            let _ = self.ensure_socks_proxy();
-            self.write_socks_gate_state("open");
-            eprintln!("data-plane health recovered after xtunnel reset ({})", xtunnel);
+        if status.connected {
+            match self.check_and_record_data_plane() {
+                Ok(()) => {
+                    self.health_failures = 0;
+                    let _ = self.ensure_socks_proxy();
+                    self.write_socks_gate_state("open");
+                    eprintln!("data-plane health recovered after xtunnel reset ({})", xtunnel);
+                }
+                Err(err) => {
+                    self.write_socks_gate_state("closed");
+                    eprintln!(
+                        "data-plane health is still unhealthy after xtunnel reset ({}): {}",
+                        xtunnel, err
+                    );
+                }
+            }
         } else {
             self.write_socks_gate_state("closed");
             eprintln!("data-plane health is still unhealthy after xtunnel reset ({})", xtunnel);
@@ -1509,6 +1613,22 @@ fn trim_env_value(value: &str) -> String {
             || (bytes[0] == b'"' && bytes[out.len() - 1] == b'"')
         {
             out = out[1..out.len() - 1].to_string();
+        }
+    }
+    out
+}
+
+fn json_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch < ' ' => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
         }
     }
     out

@@ -274,6 +274,10 @@ Assert-Contains $deploy "/opt/atrust-lite-host-root/opt/atrust-lite/atrust-lite-
   "deploy must update the host-native supervisor binary when that runtime exists"
 Assert-Contains $deploy "compiled supervisor requires GLIBC_" `
   "deploy must reject host-native supervisor binaries that exceed the runtime root glibc"
+Assert-Contains $deploy "glibc_max()" `
+  "deploy must validate the supervisor GLIBC floor before installing into the host runtime root"
+Assert-Contains $deploy 'grep -E "^[0-9]+([.][0-9]+)*$"' `
+  "deploy GLIBC validation must ignore non-version symbols such as GLIBC_PRIVATE"
 Assert-Contains $deploy "curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs" `
   "deploy may install the latest Rust toolchain on the target host"
 Assert-Contains $deploy "/srv/atrust-vpn/helper/atrust-sdk-helper " `
@@ -317,6 +321,10 @@ Assert-Contains $supervisor "ATRUST_HEALTH_SOCKS_PROBE_HOST" `
   "Rust supervisor must support an opt-in SOCKS data-plane health probe"
 Assert-Contains $supervisor "fn check_data_plane(&self)" `
   "Rust supervisor watchdog must validate the real data plane"
+Assert-Contains $supervisor "sdkConnected" `
+  "Rust supervisor status must distinguish SDK state from usable data-plane state"
+Assert-Contains $supervisor "dataPlane" `
+  "Rust supervisor status must expose data-plane health"
 Assert-Contains $supervisor "data-plane health failed" `
   "Rust supervisor must log data-plane health failures"
 Assert-Contains $supervisor "ACTIVE_SOCKS_CLIENTS" `
@@ -340,8 +348,12 @@ Assert-Contains $socksGateSync 'mode=${MODE}' `
   "host SOCKS gate status must expose the active mode"
 Assert-Contains $socksGateSync "ATRUST-SOCKS-GATE" `
   "host SOCKS gate must use a dedicated NAT chain"
+Assert-Contains $socksGateSync 'if [[ "${MODE}" != "host" ]]; then' `
+  "host SOCKS gate status must not inspect Docker and wake the daemon"
 Assert-Contains $liveCheck "embedded-socks" `
   "live check must verify embedded SOCKS"
+Assert-Contains $liveCheck '$status.dataPlane.status -eq "healthy"' `
+  "live check must fail connected validation when data-plane probes are unhealthy"
 Assert-Contains $disconnect "embedded SOCKS listener" `
   "disconnect script must verify embedded SOCKS shutdown"
 Assert-Contains $requestSms "pending SMS host SOCKS gate should be closed" `
