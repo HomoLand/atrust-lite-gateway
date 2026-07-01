@@ -350,6 +350,8 @@ Assert-Contains $socksGateSync "ATRUST-SOCKS-GATE" `
   "host SOCKS gate must use a dedicated NAT chain"
 Assert-Contains $socksGateSync 'if [[ "${MODE}" != "host" ]]; then' `
   "host SOCKS gate status must not inspect Docker and wake the daemon"
+Assert-Contains $socksGateSync '! -i lo -p tcp' `
+  "host SOCKS gate must not block local loopback probes"
 Assert-Contains $liveCheck "embedded-socks" `
   "live check must verify embedded SOCKS"
 Assert-Contains $liveCheck '$status.dataPlane.status -eq "healthy"' `

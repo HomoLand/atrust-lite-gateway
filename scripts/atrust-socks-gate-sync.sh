@@ -32,18 +32,28 @@ container_ip() {
 }
 
 input_reject_present() {
+  iptables -C "${INPUT_CHAIN}" ! -i lo -p tcp -m tcp --dport "${PORT}" -j REJECT --reject-with tcp-reset >/dev/null 2>&1
+}
+
+legacy_input_reject_present() {
   iptables -C "${INPUT_CHAIN}" -p tcp -m tcp --dport "${PORT}" -j REJECT --reject-with tcp-reset >/dev/null 2>&1
 }
 
 remove_input_reject() {
   while input_reject_present; do
+    iptables -D "${INPUT_CHAIN}" ! -i lo -p tcp -m tcp --dport "${PORT}" -j REJECT --reject-with tcp-reset >/dev/null 2>&1 || break
+  done
+  while legacy_input_reject_present; do
     iptables -D "${INPUT_CHAIN}" -p tcp -m tcp --dport "${PORT}" -j REJECT --reject-with tcp-reset >/dev/null 2>&1 || break
   done
 }
 
 ensure_input_reject() {
+  while legacy_input_reject_present; do
+    iptables -D "${INPUT_CHAIN}" -p tcp -m tcp --dport "${PORT}" -j REJECT --reject-with tcp-reset >/dev/null 2>&1 || break
+  done
   if ! input_reject_present; then
-    iptables -I "${INPUT_CHAIN}" 1 -p tcp -m tcp --dport "${PORT}" -j REJECT --reject-with tcp-reset
+    iptables -I "${INPUT_CHAIN}" 1 ! -i lo -p tcp -m tcp --dport "${PORT}" -j REJECT --reject-with tcp-reset
   fi
 }
 
