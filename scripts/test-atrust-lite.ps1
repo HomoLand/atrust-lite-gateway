@@ -185,12 +185,26 @@ Assert-Contains $buildImageSh "rustc --edition=2021" `
   "local image build must compile the Rust supervisor"
 Assert-Contains $buildImageSh "atrust-lite-root" `
   "local image build must prepare a local runtime root"
+Assert-Contains $buildImageSh "need_cmd curl" `
+  "local image build must require curl for optional in-tunnel keepalive"
+Assert-Contains $buildImageSh 'copy_elf_deps_to_root "${curl_bin}"' `
+  "local image build must copy curl dependencies into scratch runtime roots"
+Assert-Contains $buildImageSh "cp -aL" `
+  "local image build must dereference runtime library symlinks inside scratch roots"
+Assert-Contains $buildImageSh 'rm -f "${ROOT_DIR}${dep}"' `
+  "local image build must overwrite dangling runtime library symlinks"
+Assert-Contains $buildImageSh "libc.so.*|ld-linux*" `
+  "local image build must not overwrite the runtime root glibc"
+Assert-Contains $buildImageSh '${ROOT_DIR}/usr/bin/curl' `
+  "local image build must normalize curl to the supervisor default path"
 Assert-Contains $buildImageSh "--skip-dependency-check" `
   "slim image build must defer dependency checks to the final Debian base"
 Assert-Contains $buildImageSh "test ! -e /usr/bin/python3" `
   "scratch image verification must reject Python"
 Assert-Contains $buildImageSh "test ! -e /usr/bin/busybox" `
   "scratch image verification must reject BusyBox"
+Assert-Contains $buildImageSh "/usr/bin/curl --version" `
+  "scratch image verification must keep curl available for optional keepalive"
 
 Assert-Contains $buildImagePs '[ValidateSet("scratch", "slim")]' `
   "PowerShell image build must support scratch and slim flavors"
@@ -210,6 +224,10 @@ foreach ($script in @($buildImagePs, $deploy, $opsCommon)) {
   Assert-Contains $script "IdentityAgent=none" `
     "SSH scripts that accept IdentityFile must bypass ssh-agent for that key"
 }
+Assert-Contains $opsCommon "systemctl is-active --quiet docker.service" `
+  "operator checks must not wake Docker through socket activation"
+Assert-Contains $deploy "atrust-openclash-route-sync.timer" `
+  "host deploy must disable the legacy local route-sync timer"
 
 Assert-Contains $scratchDockerfile "FROM scratch" `
   "scratch Dockerfile must use an empty final base"
@@ -253,6 +271,18 @@ Assert-Contains $installHost "ln -sfn /dev/null /etc/systemd/system/atrust-vpn.s
   "host-native installer must null-mask the legacy Docker gateway unit"
 Assert-Contains $installHost "disable --now docker.socket" `
   "host-native installer must disable Docker socket activation"
+Assert-Contains $installHost "    curl \" `
+  "host-native installer must install curl for optional in-tunnel keepalive"
+Assert-Contains $installHost 'copy_elf_deps_to_root "${curl_bin}"' `
+  "host-native installer must copy curl dependencies into the chroot"
+Assert-Contains $installHost "cp -aL" `
+  "host-native installer must dereference runtime library symlinks inside the chroot"
+Assert-Contains $installHost 'rm -f "${HOST_ROOT}${dep}"' `
+  "host-native installer must overwrite dangling runtime library symlinks"
+Assert-Contains $installHost "libc.so.*|ld-linux*" `
+  "host-native installer must not overwrite the runtime root glibc"
+Assert-Contains $installHost '${HOST_ROOT}/usr/bin/curl' `
+  "host-native installer must normalize curl to the supervisor default path"
 Assert-Contains $installHost "LimitNOFILE=65535" `
   "host-native install must raise the supervisor file descriptor limit"
 Assert-Contains $installHost "TasksMax=4096" `
@@ -265,6 +295,8 @@ Assert-Contains $hostRun "resources/lib" `
   "host-native runner must include aTrust resources/lib in LD_LIBRARY_PATH"
 Assert-Contains $hostRun "ATRUST_HEALTH_SOCKS_PROBE_HOST" `
   "host-native runner must pass data-plane health probe settings into the chroot"
+Assert-Contains $hostRun "ATRUST_KEEPALIVE_URLS" `
+  "host-native runner must pass optional keepalive settings into the chroot"
 Assert-Contains $hostRun "ATRUST_SOCKS_MAX_CLIENTS" `
   "host-native runner must pass SOCKS client limits into the chroot"
 
@@ -286,6 +318,16 @@ Assert-Contains $deploy "glibc_max()" `
   "deploy must validate the supervisor GLIBC floor before installing into the host runtime root"
 Assert-Contains $deploy 'grep -E "^[0-9]+([.][0-9]+)*$"' `
   "deploy GLIBC validation must ignore non-version symbols such as GLIBC_PRIVATE"
+Assert-Contains $deploy "copy_dep()" `
+  "deploy must copy curl and its runtime libraries into the host-native chroot"
+Assert-Contains $deploy "cp -aL" `
+  "deploy must dereference runtime library symlinks inside the host-native chroot"
+Assert-Contains $deploy 'rm -f "$root$dep"' `
+  "deploy must overwrite dangling runtime library symlinks"
+Assert-Contains $deploy "libc.so.*|ld-linux*" `
+  "deploy must not overwrite the runtime root glibc"
+Assert-Contains $deploy '$root/usr/bin/curl' `
+  "deploy must normalize curl to the supervisor default path"
 Assert-Contains $deploy "curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs" `
   "deploy may install the latest Rust toolchain on the target host"
 Assert-Contains $deploy "/srv/atrust-vpn/helper/atrust-sdk-helper " `
@@ -327,6 +369,12 @@ Assert-Contains $supervisor "ATRUST_HEALTH_DNS_PROBE_HOST" `
   "Rust supervisor must support an opt-in aTrust DNS data-plane health probe"
 Assert-Contains $supervisor "ATRUST_HEALTH_SOCKS_PROBE_HOST" `
   "Rust supervisor must support an opt-in SOCKS data-plane health probe"
+Assert-Contains $supervisor "ATRUST_KEEPALIVE_URLS" `
+  "Rust supervisor must support optional in-tunnel keepalive traffic"
+Assert-Contains $supervisor "fn keepalive_tick_if_due(&mut self)" `
+  "Rust supervisor must keep keepalive traffic separate from status refreshes"
+Assert-Contains $supervisor "--socks5-hostname" `
+  "Rust supervisor keepalive must traverse the embedded SOCKS data path"
 Assert-Contains $supervisor "fn check_data_plane(&self)" `
   "Rust supervisor watchdog must validate the real data plane"
 Assert-Contains $supervisor "sdkConnected" `

@@ -19,7 +19,8 @@ Provide a small, auditable workflow for a dedicated Linux gateway that can:
 4. start aTrust Core/Xtunnel on demand;
 5. expose an embedded SOCKS5 endpoint after the VPN tunnel is ready;
 6. converge stale externally-expired sessions back to a closed host gate;
-7. return to low-resource idle after disconnect or SMS timeout.
+7. optionally emit lightweight in-tunnel keepalive traffic through SOCKS;
+8. return to low-resource idle after disconnect or SMS timeout.
 
 The managed runtime does not use browser automation, mailbox polling, GUI
 automation, VNC, noVNC, Dante, a runtime package installer, Python watchdogs,
@@ -48,17 +49,17 @@ this project.
 Recent aTrust Linux packages place vendor libraries such as Boost under
 `/usr/share/sangfor/aTrust/resources/lib` and also rely on a small set of distro
 shared libraries, including `libx11-6`, `libxtst6`, `libproxy1v5`,
-`libharfbuzz0b`, and `libgl1` on Debian/Ubuntu-family systems. The initializer
-copies host-provided shared libraries into scratch or host-native runtime roots
-and fails fast if required libraries are still missing. The slim image recipe
-installs those distro libraries in the final Debian base.
+`libharfbuzz0b`, `libgl1`, and `curl` on Debian/Ubuntu-family systems. The
+initializer copies host-provided shared libraries into scratch or host-native
+runtime roots and fails fast if required libraries are still missing. The slim
+image recipe installs those distro libraries in the final Debian base.
 
 ## Runtime Model
 
 The supervisor is the only managed long-running process in idle state. It owns
 the helper API, SDK interaction, Core/Xtunnel lifecycle, SMS TTL, optional
-connected-signal hook, embedded SOCKS5 listener, SOCKS gate state, and a small
-stale-session watchdog.
+connected-signal hook, embedded SOCKS5 listener, SOCKS gate state, a small
+stale-session watchdog, and optional in-tunnel keepalive traffic.
 
 | State | Expected processes | SOCKS host gate | Notes |
 |---|---|---|---|
@@ -130,6 +131,13 @@ Runtime values:
   entries.
 - `ATRUST_WATCHDOG_INTERVAL_SECONDS`: stale-session check interval; set to `0`
   to disable.
+- `ATRUST_KEEPALIVE_URLS`: optional comma- or whitespace-separated URLs to
+  request through the embedded SOCKS path after health checks pass.
+- `ATRUST_KEEPALIVE_INTERVAL_SECONDS`: keepalive interval; set to `0` to
+  disable.
+- `ATRUST_KEEPALIVE_TIMEOUT_SECONDS`: curl timeout for each keepalive request.
+- `ATRUST_KEEPALIVE_METHOD`: HTTP method for keepalive requests; defaults to
+  `GET`.
 
 Credentials, helper tokens, OTP values, internal endpoints, router keys, and
 deployment-only domains must stay in local root-only files, local shell

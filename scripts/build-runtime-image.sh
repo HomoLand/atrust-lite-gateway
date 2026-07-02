@@ -98,6 +98,7 @@ need_cmd docker
 need_cmd install
 need_cmd ldd
 need_cmd readlink
+need_cmd curl
 
 BUILD_DIR="$(mktemp -d)"
 trap 'rm -rf "${BUILD_DIR}"' EXIT
@@ -123,8 +124,14 @@ bash "${SCRIPT_DIR}/init-atrust-runtime.sh" "${init_args[@]}"
 copy_dep_to_root() {
   local dep="$1"
   [[ -n "${dep}" && -e "${dep}" ]] || return 0
+  case "$(basename "${dep}")" in
+    libc.so.*|ld-linux*|libm.so.*|libpthread.so.*|libdl.so.*|librt.so.*|libresolv.so.*|libnss_*.so.*|libutil.so.*)
+      return 0
+      ;;
+  esac
   install -d -m 0755 "${ROOT_DIR}$(dirname "${dep}")"
-  cp -a "${dep}" "${ROOT_DIR}${dep}"
+  rm -f "${ROOT_DIR}${dep}"
+  cp -aL "${dep}" "${ROOT_DIR}${dep}"
   if [[ -L "${dep}" ]]; then
     local target
     target="$(readlink -f "${dep}" 2>/dev/null || true)"
@@ -150,6 +157,12 @@ else
     "${REPO_ROOT}/scripts/atrust-lite-supervisor.rs"
 fi
 copy_elf_deps_to_root "${ROOT_DIR}/opt/atrust-lite/atrust-lite-supervisor"
+curl_bin="$(command -v curl)"
+install -d -m 0755 "${ROOT_DIR}$(dirname "${curl_bin}")"
+cp -a "${curl_bin}" "${ROOT_DIR}${curl_bin}"
+install -d -m 0755 "${ROOT_DIR}/usr/bin"
+install -m 0755 "${curl_bin}" "${ROOT_DIR}/usr/bin/curl"
+copy_elf_deps_to_root "${curl_bin}"
 
 cp "${REPO_ROOT}/scripts/Dockerfile.${FLAVOR}" "${BUILD_DIR}/Dockerfile"
 docker build --pull=false -t "${TAG}" -f "${BUILD_DIR}/Dockerfile" "${BUILD_DIR}"
@@ -165,6 +178,7 @@ if [[ "${VERIFY}" == "1" ]]; then
       test -d /usr/share/sangfor/aTrust/resources/bin/plugins/aTrustCore
       test ! -e /usr/bin/python3
       test ! -e /usr/bin/busybox
+      /usr/bin/curl --version >/dev/null
       test ! -e /usr/local/share/novnc
       test ! -e /usr/share/sangfor/aTrust/resources/app
       test ! -e /usr/share/sangfor/aTrust/resources/shell
@@ -182,6 +196,7 @@ if [[ "${VERIFY}" == "1" ]]; then
       test ! -e /usr/local/share/novnc
       test ! -e /usr/share/sangfor/aTrust/resources/app
       test ! -e /usr/share/sangfor/aTrust/resources/shell
+      curl --version >/dev/null
       ldd /opt/atrust-lite/atrust-lite-supervisor >/tmp/atrust-lite-ldd
       ldd /usr/share/sangfor/aTrust/resources/bin/aTrustAgent >>/tmp/atrust-lite-ldd
       ldd /usr/share/sangfor/aTrust/resources/bin/aTrustXtunnel-64 >>/tmp/atrust-lite-ldd

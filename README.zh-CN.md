@@ -13,7 +13,8 @@ supervisor 包住 aTrust SDK 登录流程，按需启动 Core/Xtunnel，并且�
 ## 包含内容
 
 - `scripts/atrust-lite-supervisor.rs`：Rust supervisor、helper API、短信流程、
-  aTrust Core/Xtunnel 生命周期管理、stale-session watchdog 和内置 SOCKS5。
+  aTrust Core/Xtunnel 生命周期管理、stale-session watchdog、可选隧道内
+  keepalive 和内置 SOCKS5。
 - `scripts/init-atrust-runtime.sh`：本地初始化器，从已授权的上游 aTrust `.deb`
   提取最小 runtime root。
 - `scripts/build-runtime-image.sh`：本地 Docker 镜像构建入口。
@@ -38,7 +39,8 @@ operator script -> Rust supervisor API -> aTrust SDK/Core/Xtunnel -> embedded SO
 - 已授权访问上游深信服 aTrust Linux `.deb`。
 - 构建/安装主机上有 Rust `rustc`；或者传入已编译的 `atrust-lite-supervisor`。
 - scratch 或本机运行的 runtime root 需要构建/安装主机提供常见 aTrust 共享库依赖，
-  例如 `libx11-6`、`libxtst6`、`libproxy1v5`、`libharfbuzz0b` 和 `libgl1`。
+  例如 `libx11-6`、`libxtst6`、`libproxy1v5`、`libharfbuzz0b`、`libgl1`
+  和 `curl`。
   host-native installer 会在 apt 系统上自动安装这些包。
 - 只有选择镜像部署时才需要 Docker。
 - 只有使用 Windows 侧操作脚本时才需要 PowerShell 和 OpenSSH。
@@ -97,6 +99,16 @@ ATRUST_PASSWORD=change-me
 ATRUST_HELPER_TOKEN=change-me
 ```
 
+可选 keepalive 流量可以写在 `/etc/atrust-vpn/runtime.env`。这里应使用适合定期
+访问的内网 URL；supervisor 会在数据面健康后通过内置 SOCKS 路径访问它。
+
+```dotenv
+ATRUST_KEEPALIVE_URLS=https://internal.example.com/
+ATRUST_KEEPALIVE_INTERVAL_SECONDS=60
+ATRUST_KEEPALIVE_TIMEOUT_SECONDS=8
+ATRUST_KEEPALIVE_METHOD=GET
+```
+
 ## 操作命令
 
 在工作站配置 gateway SSH 目标：
@@ -131,6 +143,7 @@ npm run build-image -- -HostName <gateway-host> -User <ssh-user> `
 - 验证码只作为显式用户输入接收，不持久化。
 - 只有确认 connected 后才开放 SOCKS。
 - `/status` 不能在 idle 时唤醒 SDK 或启动 aTrust 进程。
+- Keepalive URL 属于本地 runtime 配置，本项目不会提交这些地址。
 - 凭据、token、内部域名和路由策略都留在本地 runtime 配置。
 
 ## 验证

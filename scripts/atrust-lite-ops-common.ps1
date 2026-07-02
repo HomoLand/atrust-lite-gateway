@@ -97,7 +97,9 @@ helper_env="${ATRUST_HELPER_ENV_FILE:-/srv/atrust-vpn/root/.atrust-lite/helper.e
 atrust_runtime_mode() {
   if systemctl is-active --quiet atrust-lite-host.service 2>/dev/null; then
     echo host
-  elif command -v docker >/dev/null 2>&1 && docker inspect "${container}" >/dev/null 2>&1; then
+  elif systemctl is-active --quiet docker.service 2>/dev/null &&
+    command -v docker >/dev/null 2>&1 &&
+    docker inspect "${container}" >/dev/null 2>&1; then
     echo docker
   else
     echo unknown

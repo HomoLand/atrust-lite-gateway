@@ -95,6 +95,11 @@ struct Config {
     health_socks_probe_host: String,
     health_socks_probe_port: u16,
     health_socks_proxy_host: String,
+    keepalive_urls: String,
+    keepalive_interval_seconds: u64,
+    keepalive_timeout_seconds: u64,
+    keepalive_method: String,
+    keepalive_curl_bin: String,
 }
 
 impl Config {
@@ -146,6 +151,15 @@ impl Config {
                 .parse()
                 .unwrap_or(443),
             health_socks_proxy_host: env_value("ATRUST_HEALTH_SOCKS_PROXY_HOST", "127.0.0.1"),
+            keepalive_urls: env_value("ATRUST_KEEPALIVE_URLS", ""),
+            keepalive_interval_seconds: env_value("ATRUST_KEEPALIVE_INTERVAL_SECONDS", "0")
+                .parse()
+                .unwrap_or(0),
+            keepalive_timeout_seconds: env_value("ATRUST_KEEPALIVE_TIMEOUT_SECONDS", "8")
+                .parse()
+                .unwrap_or(8),
+            keepalive_method: env_value("ATRUST_KEEPALIVE_METHOD", "GET"),
+            keepalive_curl_bin: env_value("ATRUST_KEEPALIVE_CURL_BIN", "/usr/bin/curl"),
         };
         cfg.load_env_file();
         if let Ok(value) = env::var("ATRUST_HELPER_TOKEN") {
@@ -231,8 +245,26 @@ impl Config {
                 self.health_socks_probe_port = value.parse().unwrap_or(443)
             }
             "ATRUST_HEALTH_SOCKS_PROXY_HOST" => self.health_socks_proxy_host = value,
+            "ATRUST_KEEPALIVE_URLS" => self.keepalive_urls = value,
+            "ATRUST_KEEPALIVE_INTERVAL_SECONDS" => {
+                self.keepalive_interval_seconds = value.parse().unwrap_or(0)
+            }
+            "ATRUST_KEEPALIVE_TIMEOUT_SECONDS" => {
+                self.keepalive_timeout_seconds = value.parse().unwrap_or(8)
+            }
+            "ATRUST_KEEPALIVE_METHOD" => self.keepalive_method = value,
+            "ATRUST_KEEPALIVE_CURL_BIN" => self.keepalive_curl_bin = value,
             _ => {}
         }
+    }
+
+    fn keepalive_urls(&self) -> Vec<String> {
+        self.keepalive_urls
+            .split(|ch: char| ch == ',' || ch.is_ascii_whitespace())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .collect()
     }
 }
 
@@ -409,11 +441,15 @@ struct Supervisor {
     sdk: Option<Sdk>,
     socks: Option<SocksServer>,
     last_watchdog: Instant,
+    last_keepalive: Instant,
     health_failures: u32,
     data_plane_healthy: bool,
     data_plane_last_error: String,
     data_plane_last_checked: u64,
     data_plane_last_ok: u64,
+    keepalive_last_run: u64,
+    keepalive_last_ok: u64,
+    keepalive_last_error: String,
 }
 
 impl Supervisor {
@@ -424,11 +460,15 @@ impl Supervisor {
             sdk: None,
             socks: None,
             last_watchdog: Instant::now(),
+            last_keepalive: Instant::now(),
             health_failures: 0,
             data_plane_healthy: false,
             data_plane_last_error: String::new(),
             data_plane_last_checked: 0,
             data_plane_last_ok: 0,
+            keepalive_last_run: 0,
+            keepalive_last_ok: 0,
+            keepalive_last_error: String::new(),
         })
     }
 
@@ -474,6 +514,10 @@ impl Supervisor {
 
     fn data_plane_probe_enabled(&self) -> bool {
         !self.cfg.health_dns_probe_host.is_empty() || !self.cfg.health_socks_probe_host.is_empty()
+    }
+
+    fn keepalive_enabled(&self) -> bool {
+        self.cfg.keepalive_interval_seconds > 0 && !self.cfg.keepalive_urls().is_empty()
     }
 
     fn mark_data_plane_ok(&mut self) {
@@ -959,7 +1003,9 @@ impl Supervisor {
              \"sdkConnected\":{},\"pendingSms\":{},\"pendingSmsExpiresIn\":{},\
              \"userStatus\":{},\"tunnelStatus\":{},\
              \"dataPlane\":{{\"enabled\":{},\"status\":\"{}\",\"healthy\":{},\
-             \"lastChecked\":{},\"lastOk\":{},\"failureCount\":{},\"lastError\":\"{}\"}}}}",
+             \"lastChecked\":{},\"lastOk\":{},\"failureCount\":{},\"lastError\":\"{}\"}},\
+             \"keepAlive\":{{\"enabled\":{},\"intervalSeconds\":{},\"lastRun\":{},\
+             \"lastOk\":{},\"lastError\":\"{}\"}}}}",
             lifecycle_status,
             message,
             status.sdk_code,
@@ -975,7 +1021,12 @@ impl Supervisor {
             self.data_plane_last_checked,
             self.data_plane_last_ok,
             self.health_failures,
-            json_escape(&self.data_plane_last_error)
+            json_escape(&self.data_plane_last_error),
+            json_bool(self.keepalive_enabled()),
+            self.cfg.keepalive_interval_seconds,
+            self.keepalive_last_run,
+            self.keepalive_last_ok,
+            json_escape(&self.keepalive_last_error)
         )
     }
 
@@ -1210,6 +1261,9 @@ impl Supervisor {
                     }
                     self.health_failures = 0;
                     self.write_socks_gate_state("open");
+                    if let Err(err) = self.keepalive_tick_if_due() {
+                        eprintln!("keepalive request failed: {}", err);
+                    }
                 }
                 Err(err) => {
                     self.health_failures = self.health_failures.saturating_add(1);
@@ -1257,6 +1311,96 @@ impl Supervisor {
             )?;
         }
         Ok(())
+    }
+
+    fn keepalive_tick_if_due(&mut self) -> Result<(), String> {
+        if !self.keepalive_enabled() {
+            return Ok(());
+        }
+        let interval = self.cfg.keepalive_interval_seconds.max(10);
+        if self.last_keepalive.elapsed() < Duration::from_secs(interval) {
+            return Ok(());
+        }
+        self.last_keepalive = Instant::now();
+        self.keepalive_last_run = unix_time();
+        match self.run_keepalive_requests() {
+            Ok(()) => {
+                self.keepalive_last_ok = self.keepalive_last_run;
+                self.keepalive_last_error.clear();
+                Ok(())
+            }
+            Err(err) => {
+                self.keepalive_last_error = err.clone();
+                Err(err)
+            }
+        }
+    }
+
+    fn run_keepalive_requests(&self) -> Result<(), String> {
+        let urls = self.cfg.keepalive_urls();
+        let mut failures = Vec::new();
+        for url in urls {
+            match self.run_keepalive_request(&url) {
+                Ok(()) => return Ok(()),
+                Err(err) => failures.push(format!("{} ({})", url, err)),
+            }
+        }
+        Err(failures.join("; "))
+    }
+
+    fn run_keepalive_request(&self, url: &str) -> Result<(), String> {
+        if !Path::new(&self.cfg.keepalive_curl_bin).exists() {
+            return Err(format!("curl binary missing: {}", self.cfg.keepalive_curl_bin));
+        }
+        let proxy = format!("{}:{}", self.cfg.health_socks_proxy_host, self.cfg.socks_port);
+        let timeout = self.cfg.keepalive_timeout_seconds.max(1).to_string();
+        let method = self.cfg.keepalive_method.trim().to_ascii_uppercase();
+        let mut cmd = Command::new(&self.cfg.keepalive_curl_bin);
+        cmd.arg("--silent")
+            .arg("--show-error")
+            .arg("--output")
+            .arg("/dev/null")
+            .arg("--write-out")
+            .arg("%{http_code}")
+            .arg("--connect-timeout")
+            .arg(&timeout)
+            .arg("--max-time")
+            .arg(&timeout)
+            .arg("--socks5-hostname")
+            .arg(&proxy)
+            .arg("--insecure")
+            .stdin(Stdio::null());
+        if method == "HEAD" {
+            cmd.arg("--head");
+        } else {
+            cmd.arg("--request").arg(method.as_str());
+            if method == "GET" {
+                cmd.arg("--range").arg("0-0");
+            }
+        }
+        let output = cmd
+            .arg(url)
+            .output()
+            .map_err(|err| format!("curl keepalive failed to start: {}", err))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let http_code = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Err(format!(
+            "curl exited with {}{}{}",
+            output.status,
+            if http_code.is_empty() {
+                String::new()
+            } else {
+                format!(", http {}", http_code)
+            },
+            if stderr.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", stderr)
+            }
+        ))
     }
 
     fn recover_data_plane(&mut self, reason: &str) {

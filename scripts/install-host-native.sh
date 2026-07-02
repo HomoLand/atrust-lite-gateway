@@ -119,6 +119,7 @@ install_runtime_deps() {
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
   apt-get install -y --no-install-recommends \
+    curl \
     libgl1 \
     libharfbuzz0b \
     libproxy1v5 \
@@ -145,8 +146,14 @@ bash "${SCRIPT_DIR}/init-atrust-runtime.sh" "${init_args[@]}"
 copy_dep_to_root() {
   local dep="$1"
   [[ -n "${dep}" && -e "${dep}" ]] || return 0
+  case "$(basename "${dep}")" in
+    libc.so.*|ld-linux*|libm.so.*|libpthread.so.*|libdl.so.*|librt.so.*|libresolv.so.*|libnss_*.so.*|libutil.so.*)
+      return 0
+      ;;
+  esac
   install -d -m 0755 "${HOST_ROOT}$(dirname "${dep}")"
-  cp -a "${dep}" "${HOST_ROOT}${dep}"
+  rm -f "${HOST_ROOT}${dep}"
+  cp -aL "${dep}" "${HOST_ROOT}${dep}"
   if [[ -L "${dep}" ]]; then
     local target
     target="$(readlink -f "${dep}" 2>/dev/null || true)"
@@ -174,6 +181,14 @@ else
     "${REPO_ROOT}/scripts/atrust-lite-supervisor.rs"
 fi
 copy_elf_deps_to_root "${HOST_ROOT}/opt/atrust-lite/atrust-lite-supervisor"
+if command -v curl >/dev/null 2>&1; then
+  curl_bin="$(command -v curl)"
+  install -d -m 0755 "${HOST_ROOT}$(dirname "${curl_bin}")"
+  cp -a "${curl_bin}" "${HOST_ROOT}${curl_bin}"
+  install -d -m 0755 "${HOST_ROOT}/usr/bin"
+  install -m 0755 "${curl_bin}" "${HOST_ROOT}/usr/bin/curl"
+  copy_elf_deps_to_root "${curl_bin}"
+fi
 
 install -m 0755 "${REPO_ROOT}/scripts/atrust-lite-host-run.sh" /usr/local/sbin/atrust-lite-host-run
 install -m 0755 "${REPO_ROOT}/scripts/atrust-socks-gate-sync.sh" /usr/local/sbin/atrust-socks-gate-sync
@@ -190,6 +205,8 @@ if [[ ! -f "${RUNTIME_ENV_FILE}" ]]; then
 # ATRUST_WATCHDOG_INTERVAL_SECONDS=30
 # ATRUST_HEALTH_DNS_PROBE_HOST=internal.example.com
 # ATRUST_HEALTH_SOCKS_PROBE_HOST=internal.example.com
+# ATRUST_KEEPALIVE_URLS=https://internal.example.com/
+# ATRUST_KEEPALIVE_INTERVAL_SECONDS=60
 # ATRUST_SOCKS_MAX_CLIENTS=128
 # ATRUST_SOCKS_IO_TIMEOUT_SECONDS=120
 EOF

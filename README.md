@@ -14,7 +14,8 @@ paths initialize the aTrust runtime locally from a user-provided official
 ## Included
 
 - `scripts/atrust-lite-supervisor.rs`: Rust supervisor, helper API, SMS flow,
-  aTrust Core/Xtunnel lifecycle, stale-session watchdog, and embedded SOCKS5.
+  aTrust Core/Xtunnel lifecycle, stale-session watchdog, optional in-tunnel
+  keepalive, and embedded SOCKS5.
 - `scripts/init-atrust-runtime.sh`: local-only initializer that extracts a
   licensed upstream aTrust `.deb` into a minimal runtime root.
 - `scripts/build-runtime-image.sh`: local Docker image build wrapper.
@@ -41,8 +42,8 @@ operator script -> Rust supervisor API -> aTrust SDK/Core/Xtunnel -> embedded SO
   `atrust-lite-supervisor` binary.
 - For scratch or host-native runtime roots, the build/install host must provide
   common aTrust shared-library dependencies such as `libx11-6`, `libxtst6`,
-  `libproxy1v5`, `libharfbuzz0b`, and `libgl1`. The host-native installer
-  installs these automatically on apt-based systems.
+  `libproxy1v5`, `libharfbuzz0b`, `libgl1`, and `curl`. The host-native
+  installer installs these automatically on apt-based systems.
 - Docker only if you choose the image deployment path.
 - PowerShell and OpenSSH only if you use the Windows-side operator scripts.
 
@@ -101,6 +102,17 @@ ATRUST_PASSWORD=change-me
 ATRUST_HELPER_TOKEN=change-me
 ```
 
+Optional keepalive traffic can be configured in `/etc/atrust-vpn/runtime.env`.
+Use an internal URL that is safe to touch periodically; it is requested through
+the embedded SOCKS path after the data plane is healthy.
+
+```dotenv
+ATRUST_KEEPALIVE_URLS=https://internal.example.com/
+ATRUST_KEEPALIVE_INTERVAL_SECONDS=60
+ATRUST_KEEPALIVE_TIMEOUT_SECONDS=8
+ATRUST_KEEPALIVE_METHOD=GET
+```
+
 ## Operator Commands
 
 Configure the gateway SSH target on your workstation:
@@ -135,6 +147,8 @@ npm run build-image -- -HostName <gateway-host> -User <ssh-user> `
 - OTP values are accepted only as explicit user input and are not stored.
 - SOCKS is exposed only after connected state is verified.
 - `/status` must not wake the SDK or start aTrust processes while idle.
+- Keepalive URLs are local runtime settings and are never committed by this
+  project.
 - Credentials, tokens, internal domains, and routing policy stay in local
   runtime configuration.
 
