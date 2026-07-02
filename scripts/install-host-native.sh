@@ -263,6 +263,16 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
+systemctl disable --now atrust-vpn.service >/dev/null 2>&1 || true
+if [[ -e /etc/systemd/system/atrust-vpn.service && ! -L /etc/systemd/system/atrust-vpn.service ]]; then
+  mv /etc/systemd/system/atrust-vpn.service "/etc/systemd/system/atrust-vpn.service.disabled-$(date +%Y%m%d%H%M%S)"
+fi
+ln -sfn /dev/null /etc/systemd/system/atrust-vpn.service
+rm -f /etc/systemd/system/multi-user.target.wants/atrust-vpn.service
+systemctl daemon-reload
+systemctl reset-failed atrust-vpn.service >/dev/null 2>&1 || true
+systemctl disable --now docker.socket >/dev/null 2>&1 || true
+systemctl stop docker.service containerd.service >/dev/null 2>&1 || true
 systemctl enable atrust-lite-host.service atrust-socks-gate-sync.path >/dev/null
 
 if [[ "${START_UNITS}" == "1" ]]; then

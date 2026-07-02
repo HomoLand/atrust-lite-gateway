@@ -96,6 +96,9 @@ if ($Mode -eq "Docker") {
     $commands += "sudo -n systemctl stop atrust-lite-host.service >/dev/null 2>&1 || true"
     $commands += "printf 'closed\n' | sudo -n tee /srv/atrust-vpn/root/.atrust-lite/socks-gate.state >/dev/null"
   }
+  $commands += 'sudo -n bash -lc ''systemctl disable --now atrust-vpn.service >/dev/null 2>&1 || true; if [ -e /etc/systemd/system/atrust-vpn.service ] && [ ! -L /etc/systemd/system/atrust-vpn.service ]; then mv /etc/systemd/system/atrust-vpn.service "/etc/systemd/system/atrust-vpn.service.disabled-$(date +%Y%m%d%H%M%S)"; fi; ln -sfn /dev/null /etc/systemd/system/atrust-vpn.service; rm -f /etc/systemd/system/multi-user.target.wants/atrust-vpn.service; systemctl daemon-reload; systemctl reset-failed atrust-vpn.service >/dev/null 2>&1 || true'''
+  $commands += "sudo -n systemctl disable --now docker.socket >/dev/null 2>&1 || true"
+  $commands += "sudo -n systemctl stop docker.service containerd.service >/dev/null 2>&1 || true"
   $commands += "sudo -n bash -lc 'systemctl list-unit-files atrust-lite-host.service >/dev/null 2>&1 || { echo ""host-native unit is not installed; run scripts/install-host-native.sh first"" >&2; exit 1; }; systemctl restart atrust-lite-host.service'"
 }
 $commands += "sudo -n /usr/local/sbin/atrust-socks-gate-sync >/dev/null"

@@ -316,6 +316,14 @@ impl Sdk {
         }
     }
 
+    fn reset_session(&mut self) {
+        if self.initialized {
+            unsafe { (self._uninitial)() };
+            self.initialized = false;
+        }
+        self.clear_pending_sms();
+    }
+
     fn mark_pending_sms(&mut self) {
         self.pending_sms = true;
         self.pending_sms_since = Some(SystemTime::now());
@@ -496,6 +504,23 @@ impl Supervisor {
         }
     }
 
+    fn hard_reset_runtime(&mut self, reason: &str) {
+        eprintln!("data-plane health hard reset: {}", reason);
+        self.write_socks_gate_state("closed");
+        self.reset_socks_proxy();
+        self.stop_xtunnel();
+        self.stop_core();
+        if let Some(sdk) = self.sdk.as_mut() {
+            sdk.reset_session();
+        }
+        self.sdk = None;
+        self.clear_pending_sms();
+        self.health_failures = 0;
+        self.data_plane_healthy = false;
+        self.data_plane_last_error = reason.to_string();
+        self.data_plane_last_checked = unix_time();
+    }
+
     fn expire_pending_sms_if_needed(&mut self) {
         if self.pending_sms_time_remaining() != 0 {
             return;
@@ -572,8 +597,31 @@ impl Supervisor {
         let current = self.sdk_status();
         if current.connected {
             let _ = self.ensure_socks_proxy();
-            self.signal_connected_hook();
-            return self.status_json(&current);
+            if self.data_plane_probe_enabled() {
+                match self.check_and_record_data_plane() {
+                    Ok(()) => {
+                        self.health_failures = 0;
+                        self.signal_connected_hook();
+                        return self.status_json(&current);
+                    }
+                    Err(err) => {
+                        self.hard_reset_runtime(&format!(
+                            "connect found stale SDK session: {}",
+                            err
+                        ));
+                        if self.ensure_core_started() == "failed" {
+                            return failed_json("aTrust core failed to start", "core-start-failed", 0);
+                        }
+                        if self.sdk_mut().is_err() {
+                            return failed_json("aTrust SDK load failed", "sdk-load-failed", 0);
+                        }
+                        self.wait_for_core_ready();
+                    }
+                }
+            } else {
+                self.signal_connected_hook();
+                return self.status_json(&current);
+            }
         }
         if self.pending_sms() {
             let ttl = self.pending_sms_time_remaining();
@@ -852,7 +900,14 @@ impl Supervisor {
             }
             thread::sleep(Duration::from_secs(1));
         }
-        failed_json("aTrust disconnect could not be verified", "disconnect-unverified", code)
+        self.hard_reset_runtime("disconnect could not verify SDK logout");
+        format!(
+            "{{\"status\":\"disconnected\",\"message\":\"aTrust runtime was force reset after logout verification failed\",\
+             \"sdkCode\":{},\"connected\":false,\"pendingSms\":false,\
+             \"userStatus\":0,\"tunnelStatus\":0,\
+             \"core\":{{\"status\":\"force-reset\"}},\"xtunnel\":{{\"status\":\"force-reset\"}}}}",
+            code
+        )
     }
 
     fn status_json(&mut self, status: &Status) -> String {
@@ -1226,11 +1281,19 @@ impl Supervisor {
                         "data-plane health is still unhealthy after xtunnel reset ({}): {}",
                         xtunnel, err
                     );
+                    self.hard_reset_runtime(&format!(
+                        "soft recovery failed after xtunnel reset ({}): {}",
+                        xtunnel, err
+                    ));
                 }
             }
         } else {
             self.write_socks_gate_state("closed");
             eprintln!("data-plane health is still unhealthy after xtunnel reset ({})", xtunnel);
+            self.hard_reset_runtime(&format!(
+                "soft recovery did not restore SDK connection after xtunnel reset ({})",
+                xtunnel
+            ));
         }
     }
 

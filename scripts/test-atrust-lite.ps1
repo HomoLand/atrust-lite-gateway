@@ -249,6 +249,10 @@ Assert-Contains $installHost "atrust-lite-host.service" `
   "host-native installer must install the runtime systemd unit"
 Assert-Contains $installHost "atrust-socks-gate-sync.path" `
   "host-native installer must install the gate path unit"
+Assert-Contains $installHost "ln -sfn /dev/null /etc/systemd/system/atrust-vpn.service" `
+  "host-native installer must null-mask the legacy Docker gateway unit"
+Assert-Contains $installHost "disable --now docker.socket" `
+  "host-native installer must disable Docker socket activation"
 Assert-Contains $installHost "LimitNOFILE=65535" `
   "host-native install must raise the supervisor file descriptor limit"
 Assert-Contains $installHost "TasksMax=4096" `
@@ -270,6 +274,10 @@ Assert-Contains $deploy '[string]$Mode = "Host"' `
   "deploy must default to host-native mode"
 Assert-Contains $deploy '$Mode -eq "Docker"' `
   "deploy must require an explicit Docker mode to start the container runner"
+Assert-Contains $deploy "ln -sfn /dev/null /etc/systemd/system/atrust-vpn.service" `
+  "host deploy must null-mask the legacy Docker gateway unit"
+Assert-Contains $deploy "disable --now docker.socket" `
+  "host deploy must disable Docker socket activation"
 Assert-Contains $deploy "/opt/atrust-lite-host-root/opt/atrust-lite/atrust-lite-supervisor" `
   "deploy must update the host-native supervisor binary when that runtime exists"
 Assert-Contains $deploy "compiled supervisor requires GLIBC_" `
@@ -327,6 +335,12 @@ Assert-Contains $supervisor "dataPlane" `
   "Rust supervisor status must expose data-plane health"
 Assert-Contains $supervisor "data-plane health failed" `
   "Rust supervisor must log data-plane health failures"
+Assert-Contains $supervisor "fn hard_reset_runtime(&mut self" `
+  "Rust supervisor must hard-reset the runtime after failed soft data-plane recovery"
+Assert-Contains $supervisor "connect found stale SDK session" `
+  "connect must not return success for a stale SDK session with a broken data plane"
+Assert-Contains $supervisor "disconnect could not verify SDK logout" `
+  "disconnect must force-reset the runtime if SDK logout verification stalls"
 Assert-Contains $supervisor "ACTIVE_SOCKS_CLIENTS" `
   "Rust supervisor must cap active embedded SOCKS clients"
 Assert-Contains $supervisor "ATRUST_SOCKS_IO_TIMEOUT_SECONDS" `
