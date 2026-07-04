@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "test": "powershell -ExecutionPolicy Bypass -File scripts/test-atrust-lite.ps1",
+    "doctor": "bash scripts/doctor-atrust-lite.sh",
     "deploy": "powershell -ExecutionPolicy Bypass -File scripts/deploy-atrust-lite.ps1",
     "build-image": "powershell -ExecutionPolicy Bypass -File scripts/build-atrust-lite-image.ps1",
     "build-image:local": "bash scripts/build-runtime-image.sh",

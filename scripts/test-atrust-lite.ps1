@@ -29,8 +29,23 @@ function Assert-NotContains {
   }
 }
 
+function Assert-Before {
+  param(
+    [Parameter(Mandatory = $true)][string]$Text,
+    [Parameter(Mandatory = $true)][string]$First,
+    [Parameter(Mandatory = $true)][string]$Second,
+    [Parameter(Mandatory = $true)][string]$Message
+  )
+  $firstIndex = $Text.IndexOf($First)
+  $secondIndex = $Text.IndexOf($Second)
+  if ($firstIndex -lt 0 -or $secondIndex -lt 0 -or $firstIndex -ge $secondIndex) {
+    throw $Message
+  }
+}
+
 $supervisor = Read-RepoText "scripts\atrust-lite-supervisor.rs"
 $deploy = Read-RepoText "scripts\deploy-atrust-lite.ps1"
+$doctor = Read-RepoText "scripts\doctor-atrust-lite.sh"
 $buildImagePs = Read-RepoText "scripts\build-atrust-lite-image.ps1"
 $buildImageSh = Read-RepoText "scripts\build-runtime-image.sh"
 $initRuntime = Read-RepoText "scripts\init-atrust-runtime.sh"
@@ -46,6 +61,7 @@ $connectLite = Read-RepoText "scripts\connect-atrust-lite.ps1"
 $disconnect = Read-RepoText "scripts\disconnect-atrust-lite.ps1"
 $requestSms = Read-RepoText "scripts\request-atrust-lite-sms.ps1"
 $submitSms = Read-RepoText "scripts\submit-atrust-lite-sms.ps1"
+$releaseWorkflow = Read-RepoText ".github\workflows\release.yml"
 $package = Read-RepoText "package.json"
 $readme = Read-RepoText "README.md"
 $readmeZh = Read-RepoText "README.zh-CN.md"
@@ -54,6 +70,7 @@ $design = Read-RepoText "docs\design.md"
 $publicText = @(
   $supervisor,
   $deploy,
+  $doctor,
   $buildImagePs,
   $buildImageSh,
   $initRuntime,
@@ -69,6 +86,7 @@ $publicText = @(
   $disconnect,
   $requestSms,
   $submitSms,
+  $releaseWorkflow,
   $package,
   $readme,
   $readmeZh,
@@ -116,6 +134,8 @@ Assert-Contains $package '"build-image:local"' `
   "package scripts must expose local image construction"
 Assert-Contains $package '"install-host"' `
   "package scripts must expose host-native install"
+Assert-Contains $package '"doctor"' `
+  "package scripts must expose the preflight doctor"
 Assert-NotContains $package "atrust-auto-login" `
   "package scripts must not expose browser automation"
 Assert-NotContains $package "atrust-dns" `
@@ -133,6 +153,24 @@ Assert-Contains $readme "--accept-upstream-license" `
   "README must require explicit upstream license acknowledgement"
 Assert-Contains $readme "Host-Native Install" `
   "README must document the non-Docker install path"
+Assert-Contains $readme "## Preflight" `
+  "README must document the preflight doctor"
+Assert-Before $readme "## Host-Native Install" "## Local Image Build" `
+  "README must present host-native install before optional image build"
+Assert-Before $readmeZh "sudo bash scripts/install-host-native.sh" "bash scripts/build-runtime-image.sh" `
+  "Chinese README must present host-native install before optional image build"
+Assert-Contains $readme "This project does not hard-code a" `
+  "README must keep official package URLs user-supplied"
+Assert-Contains $readme "Direct helper API calls" `
+  "README must document direct curl API usage for non-Windows operators"
+Assert-Contains $readme "Prebuilt Supervisor" `
+  "README must document the prebuilt supervisor option"
+Assert-Contains $readme "/submit-sms" `
+  "README direct API example must use the real SMS endpoint"
+Assert-NotContains $readme "/submit_sms" `
+  "README must not document a non-existent SMS endpoint"
+Assert-Contains $readme "## Troubleshooting" `
+  "README must document common first-run failures"
 Assert-Contains $readme "libx11-6" `
   "README must document common distro shared-library dependencies"
 Assert-Contains $readmeZh "README.md" `
@@ -147,8 +185,38 @@ Assert-Contains $design "Host-Native Mode" `
   "design doc must describe host-native mode"
 Assert-Contains $design "resources/lib" `
   "design doc must include the aTrust resources/lib runtime path"
+Assert-Contains $design "does not embed a fixed upstream package URL" `
+  "design doc must keep aTrust package URLs user-supplied"
+Assert-Contains $design "GitHub Release artifacts" `
+  "design doc must state the release artifact boundary"
 Assert-NotContains $readme "microsocks" `
   "README must not document the removed microsocks dependency"
+
+Assert-Contains $releaseWorkflow "rust:bookworm" `
+  "release workflow must build the supervisor in a compatible bookworm userspace"
+Assert-Contains $releaseWorkflow "scripts/atrust-lite-supervisor.rs" `
+  "release workflow must build only the open source supervisor"
+Assert-Contains $releaseWorkflow "atrust-lite-supervisor-x86_64-unknown-linux-gnu.tar.gz" `
+  "release workflow must publish a named supervisor artifact"
+Assert-Contains $releaseWorkflow "does not contain Sangfor aTrust binaries" `
+  "release notes must preserve the aTrust redistribution boundary"
+Assert-NotContains $releaseWorkflow "aTrustInstaller" `
+  "release workflow must not package upstream aTrust installers"
+
+Assert-Contains $doctor "The doctor does not download or extract aTrust" `
+  "doctor must be a preflight check only"
+Assert-Contains $doctor "--atrust-deb" `
+  "doctor must validate local deb input"
+Assert-Contains $doctor "--atrust-url" `
+  "doctor must validate URL input"
+Assert-Contains $doctor "--supervisor-bin" `
+  "doctor must validate prebuilt supervisor input"
+Assert-Contains $doctor "supervisor GLIBC_" `
+  "doctor must check supervisor/runtime GLIBC compatibility"
+Assert-Contains $doctor "legacy atrust-openclash-route-sync" `
+  "doctor must warn about legacy local Docker-waking units"
+Assert-NotContains $doctor "curl --fail --location" `
+  "doctor must not download the aTrust package"
 
 Assert-Contains $initRuntime "--atrust-deb" `
   "initializer must support a local upstream deb"

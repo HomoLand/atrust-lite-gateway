@@ -35,6 +35,9 @@ The upstream aTrust package is a user-supplied input. Setup accepts either:
 
 `--accept-upstream-license` is required so the extraction step is explicit.
 `--sha256 <hex>` is supported for reproducible package verification.
+The repository does not embed a fixed upstream package URL. Users may provide
+their own authorized HTTPS URL at install time, and the download still happens
+only on the user's machine.
 
 The extraction happens on the user's build/install host:
 
@@ -45,6 +48,10 @@ official aTrust deb -> local init script -> local atrust-lite-root/
 Generated roots and images can contain Sangfor binaries, but they are local
 artifacts created by the user. They are not committed, published, or pushed by
 this project.
+
+GitHub Release artifacts, when produced, are limited to the open source Rust
+supervisor binary and checksums. They must not include Sangfor binaries, SDK
+libraries, extracted runtime roots, credentials, or images.
 
 Recent aTrust Linux packages place vendor libraries such as Boost under
 `/usr/share/sangfor/aTrust/resources/lib` and also rely on a small set of distro
@@ -184,6 +191,8 @@ bash scripts/build-runtime-image.sh \
 Host-native install:
 
 ```bash
+sudo bash scripts/doctor-atrust-lite.sh \
+  --atrust-deb ./aTrustInstaller_amd64.deb
 sudo bash scripts/install-host-native.sh \
   --atrust-deb ./aTrustInstaller_amd64.deb \
   --sha256 <expected-sha256> \

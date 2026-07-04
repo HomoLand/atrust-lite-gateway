@@ -47,32 +47,40 @@ operator script -> Rust supervisor API -> aTrust SDK/Core/Xtunnel -> embedded SO
 - Docker only if you choose the image deployment path.
 - PowerShell and OpenSSH only if you use the Windows-side operator scripts.
 
-## Local Image Build
+## Preflight
 
-Build an image on a machine that is allowed to access the upstream aTrust
-package:
+Run the doctor on the target Linux gateway before installing:
 
 ```bash
-bash scripts/build-runtime-image.sh \
+sudo bash scripts/doctor-atrust-lite.sh \
+  --atrust-deb ./aTrustInstaller_amd64.deb
+```
+
+For URL-based local initialization:
+
+```bash
+sudo bash scripts/doctor-atrust-lite.sh \
+  --atrust-url https://example.invalid/aTrustInstaller_amd64.deb
+```
+
+The URL is intentionally user-supplied. This project does not hard-code a
+Sangfor download URL or mirror aTrust packages.
+
+## Prebuilt Supervisor
+
+GitHub Releases may provide `atrust-lite-supervisor` binaries built from this
+repository's Rust source. These artifacts contain only the open source
+supervisor; they do not contain Sangfor aTrust binaries, SDK libraries,
+credentials, runtime roots, or images.
+
+Use a prebuilt supervisor to avoid installing Rust on the gateway:
+
+```bash
+sudo bash scripts/install-host-native.sh \
   --atrust-deb ./aTrustInstaller_amd64.deb \
   --sha256 <expected-sha256> \
-  --accept-upstream-license \
-  --tag atrust-lite-runtime:local
-```
-
-Equivalent URL-based initialization:
-
-```bash
-bash scripts/build-runtime-image.sh \
-  --atrust-url https://example.invalid/aTrustInstaller_amd64.deb \
-  --sha256 <expected-sha256> \
+  --supervisor-bin ./atrust-lite-supervisor \
   --accept-upstream-license
-```
-
-Run the local image:
-
-```bash
-sudo env ATRUST_IMAGE=atrust-lite-runtime:local bash scripts/atrust-vpn-run.sh
 ```
 
 ## Host-Native Install
@@ -82,6 +90,15 @@ Install directly on the gateway without Docker:
 ```bash
 sudo bash scripts/install-host-native.sh \
   --atrust-deb ./aTrustInstaller_amd64.deb \
+  --sha256 <expected-sha256> \
+  --accept-upstream-license
+```
+
+Equivalent URL-based local initialization:
+
+```bash
+sudo bash scripts/install-host-native.sh \
+  --atrust-url https://example.invalid/aTrustInstaller_amd64.deb \
   --sha256 <expected-sha256> \
   --accept-upstream-license
 ```
@@ -113,6 +130,34 @@ ATRUST_KEEPALIVE_TIMEOUT_SECONDS=8
 ATRUST_KEEPALIVE_METHOD=GET
 ```
 
+## Local Image Build
+
+Build an image on a machine that is allowed to access the upstream aTrust
+package:
+
+```bash
+bash scripts/build-runtime-image.sh \
+  --atrust-deb ./aTrustInstaller_amd64.deb \
+  --sha256 <expected-sha256> \
+  --accept-upstream-license \
+  --tag atrust-lite-runtime:local
+```
+
+Equivalent URL-based initialization:
+
+```bash
+bash scripts/build-runtime-image.sh \
+  --atrust-url https://example.invalid/aTrustInstaller_amd64.deb \
+  --sha256 <expected-sha256> \
+  --accept-upstream-license
+```
+
+Run the local image:
+
+```bash
+sudo env ATRUST_IMAGE=atrust-lite-runtime:local bash scripts/atrust-vpn-run.sh
+```
+
 ## Operator Commands
 
 Configure the gateway SSH target on your workstation:
@@ -132,6 +177,16 @@ npm run live -- -Expect Connected
 npm run disconnect
 ```
 
+Direct helper API calls are also supported from any shell on the gateway:
+
+```bash
+token="$(awk -F= '/^ATRUST_HELPER_TOKEN=/{print $2}' /srv/atrust-vpn/root/.atrust-lite/helper.env)"
+curl -fsS -H "Authorization: Bearer ${token}" http://127.0.0.1:54680/status
+curl -fsS -X POST -H "Authorization: Bearer ${token}" http://127.0.0.1:54680/connect
+curl -fsS -X POST -H "Authorization: Bearer ${token}" \
+  -d '{"smsCode":"123456"}' http://127.0.0.1:54680/submit-sms
+```
+
 Remote image build from Windows:
 
 ```powershell
@@ -140,6 +195,22 @@ npm run build-image -- -HostName <gateway-host> -User <ssh-user> `
   -Sha256 <expected-sha256> `
   -AcceptAtrustLicense
 ```
+
+## Troubleshooting
+
+- `one of --atrust-deb or --atrust-url is required`: provide an official aTrust
+  Linux package locally or as a user-supplied HTTPS URL.
+- `rustc is required`: install Rust on the build host or pass
+  `--supervisor-bin` with a compatible prebuilt supervisor.
+- `compiled supervisor requires GLIBC_*`: rebuild the supervisor on an older
+  compatible userspace, or use a release binary built for your runtime root.
+- `curl binary missing` or keepalive failures: run the host-native installer
+  again so `/usr/bin/curl` and its non-glibc dependencies are copied into the
+  runtime root.
+- Docker starts unexpectedly in host-native mode: disable legacy local units
+  that reference Docker, especially `atrust-openclash-route-sync.*`.
+- `dataPlane.status` is `unhealthy`: check the configured DNS/SOCKS health
+  probe hosts and verify that the aTrust tunnel device is up.
 
 ## Security Notes
 

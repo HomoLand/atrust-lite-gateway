@@ -45,31 +45,38 @@ operator script -> Rust supervisor API -> aTrust SDK/Core/Xtunnel -> embedded SO
 - 只有选择镜像部署时才需要 Docker。
 - 只有使用 Windows 侧操作脚本时才需要 PowerShell 和 OpenSSH。
 
-## 本地构建镜像
+## 预检
 
-在允许访问上游 aTrust 包的机器上构建镜像：
+安装前可以先在目标 Linux gateway 上跑 doctor：
 
 ```bash
-bash scripts/build-runtime-image.sh \
+sudo bash scripts/doctor-atrust-lite.sh \
+  --atrust-deb ./aTrustInstaller_amd64.deb
+```
+
+如果使用 URL 初始化：
+
+```bash
+sudo bash scripts/doctor-atrust-lite.sh \
+  --atrust-url https://example.invalid/aTrustInstaller_amd64.deb
+```
+
+URL 由用户本地传入。本项目不会硬编码深信服下载地址，也不会镜像 aTrust 包。
+
+## 预编译 Supervisor
+
+GitHub Releases 可以提供从本仓库 Rust 源码构建的 `atrust-lite-supervisor`
+二进制。这个 artifact 只包含开源 supervisor，不包含深信服 aTrust 二进制、SDK
+library、凭据、runtime root 或镜像。
+
+使用预编译 supervisor 可以避免在 gateway 上安装 Rust：
+
+```bash
+sudo bash scripts/install-host-native.sh \
   --atrust-deb ./aTrustInstaller_amd64.deb \
   --sha256 <expected-sha256> \
-  --accept-upstream-license \
-  --tag atrust-lite-runtime:local
-```
-
-也可以用 URL 初始化：
-
-```bash
-bash scripts/build-runtime-image.sh \
-  --atrust-url https://example.invalid/aTrustInstaller_amd64.deb \
-  --sha256 <expected-sha256> \
+  --supervisor-bin ./atrust-lite-supervisor \
   --accept-upstream-license
-```
-
-运行本地镜像：
-
-```bash
-sudo env ATRUST_IMAGE=atrust-lite-runtime:local bash scripts/atrust-vpn-run.sh
 ```
 
 ## 本机运行
@@ -79,6 +86,15 @@ sudo env ATRUST_IMAGE=atrust-lite-runtime:local bash scripts/atrust-vpn-run.sh
 ```bash
 sudo bash scripts/install-host-native.sh \
   --atrust-deb ./aTrustInstaller_amd64.deb \
+  --sha256 <expected-sha256> \
+  --accept-upstream-license
+```
+
+也可以用用户提供的 HTTPS URL 初始化：
+
+```bash
+sudo bash scripts/install-host-native.sh \
+  --atrust-url https://example.invalid/aTrustInstaller_amd64.deb \
   --sha256 <expected-sha256> \
   --accept-upstream-license
 ```
@@ -109,6 +125,33 @@ ATRUST_KEEPALIVE_TIMEOUT_SECONDS=8
 ATRUST_KEEPALIVE_METHOD=GET
 ```
 
+## 本地构建镜像
+
+在允许访问上游 aTrust 包的机器上构建镜像：
+
+```bash
+bash scripts/build-runtime-image.sh \
+  --atrust-deb ./aTrustInstaller_amd64.deb \
+  --sha256 <expected-sha256> \
+  --accept-upstream-license \
+  --tag atrust-lite-runtime:local
+```
+
+也可以用 URL 初始化：
+
+```bash
+bash scripts/build-runtime-image.sh \
+  --atrust-url https://example.invalid/aTrustInstaller_amd64.deb \
+  --sha256 <expected-sha256> \
+  --accept-upstream-license
+```
+
+运行本地镜像：
+
+```bash
+sudo env ATRUST_IMAGE=atrust-lite-runtime:local bash scripts/atrust-vpn-run.sh
+```
+
 ## 操作命令
 
 在工作站配置 gateway SSH 目标：
@@ -128,6 +171,16 @@ npm run live -- -Expect Connected
 npm run disconnect
 ```
 
+在 gateway 上也可以直接调用 helper API：
+
+```bash
+token="$(awk -F= '/^ATRUST_HELPER_TOKEN=/{print $2}' /srv/atrust-vpn/root/.atrust-lite/helper.env)"
+curl -fsS -H "Authorization: Bearer ${token}" http://127.0.0.1:54680/status
+curl -fsS -X POST -H "Authorization: Bearer ${token}" http://127.0.0.1:54680/connect
+curl -fsS -X POST -H "Authorization: Bearer ${token}" \
+  -d '{"smsCode":"123456"}' http://127.0.0.1:54680/submit-sms
+```
+
 从 Windows 触发远端本地镜像构建：
 
 ```powershell
@@ -136,6 +189,20 @@ npm run build-image -- -HostName <gateway-host> -User <ssh-user> `
   -Sha256 <expected-sha256> `
   -AcceptAtrustLicense
 ```
+
+## 故障排查
+
+- `one of --atrust-deb or --atrust-url is required`：需要提供本地官方包或用户自带
+  HTTPS URL。
+- `rustc is required`：安装 Rust，或传入兼容的 `--supervisor-bin`。
+- `compiled supervisor requires GLIBC_*`：用更旧兼容的 userspace 重新编译，或使用
+  匹配 runtime root 的 release binary。
+- `curl binary missing` 或 keepalive 失败：重新运行 host-native installer，让
+  `/usr/bin/curl` 和非 glibc 依赖进入 runtime root。
+- host-native 模式下 Docker 被拉起：检查并停用遗留的本地 Docker 相关 unit，尤其是
+  `atrust-openclash-route-sync.*`。
+- `dataPlane.status` 是 `unhealthy`：检查 DNS/SOCKS 健康探测目标和 aTrust tunnel
+  设备状态。
 
 ## 安全说明
 
