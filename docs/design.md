@@ -39,6 +39,13 @@ The repository does not embed a fixed upstream package URL. Users may provide
 their own authorized HTTPS URL at install time, and the download still happens
 only on the user's machine.
 
+For a local `--atrust-deb`, the preflight doctor verifies the file, optional
+SHA-256, Debian archive readability, and the expected aTrust runtime payload
+paths when `dpkg-deb` is available. For `--atrust-url`, the doctor intentionally
+does not download the package; package hash and payload validation happen during
+the local install or image-build initializer after the user's machine downloads
+the package.
+
 The extraction happens on the user's build/install host:
 
 ```text

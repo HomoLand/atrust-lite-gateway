@@ -26,6 +26,25 @@ need_cmd() {
   command -v "$1" >/dev/null 2>&1 || fail "missing required command: $1"
 }
 
+validate_sha256_arg() {
+  [[ "$1" =~ ^[0-9a-fA-F]{64}$ ]] || fail "--sha256 must be a 64-character hex digest"
+}
+
+require_runtime_file() {
+  local path="$1"
+  [[ -f "${path}" ]] || fail "extracted aTrust runtime is missing file: ${path#${OUTPUT_ROOT}}"
+}
+
+require_runtime_executable() {
+  local path="$1"
+  [[ -x "${path}" ]] || fail "extracted aTrust runtime is missing executable: ${path#${OUTPUT_ROOT}}"
+}
+
+require_runtime_dir() {
+  local path="$1"
+  [[ -d "${path}" ]] || fail "extracted aTrust runtime is missing directory: ${path#${OUTPUT_ROOT}}"
+}
+
 ATRUST_DEB=""
 ATRUST_URL=""
 SHA256=""
@@ -134,6 +153,7 @@ else
 fi
 
 if [[ -n "${SHA256}" ]]; then
+  validate_sha256_arg "${SHA256}"
   actual_sha256="$(sha256sum "${DEB_PATH}" | awk '{print $1}')"
   if [[ "${actual_sha256,,}" != "${SHA256,,}" ]]; then
     fail "sha256 mismatch: expected ${SHA256}, got ${actual_sha256}"
@@ -489,10 +509,11 @@ rm -rf \
   "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/app" \
   "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/shell"
 
-test -x "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/aTrustAgent"
-test -x "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/aTrustXtunnel-64"
-test -f "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/libaTrustSDK.so"
-test -d "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/plugins/aTrustCore"
+require_runtime_executable "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/aTrustAgent"
+require_runtime_executable "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/aTrustXtunnel-64"
+require_runtime_file "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/libaTrustSDK.so"
+require_runtime_file "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/plugins/aTrustCore/libaTrustCore.so"
+require_runtime_dir "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/plugins/aTrustCore"
 
 verify_runtime_deps() {
   local runtime_ld_path missing

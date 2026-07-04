@@ -155,6 +155,12 @@ Assert-Contains $readme "Host-Native Install" `
   "README must document the non-Docker install path"
 Assert-Contains $readme "## Preflight" `
   "README must document the preflight doctor"
+Assert-Contains $readme "## Package Validation" `
+  "README must explain aTrust package validation"
+Assert-Contains $readme "The install and image-build flows then download locally" `
+  "README must distinguish URL preflight from install-time package validation"
+Assert-Contains $readme "plugins/aTrustCore/libaTrustCore.so" `
+  "README must document the required aTrustCore payload"
 Assert-Before $readme "## Host-Native Install" "## Local Image Build" `
   "README must present host-native install before optional image build"
 Assert-Before $readmeZh "sudo bash scripts/install-host-native.sh" "bash scripts/build-runtime-image.sh" `
@@ -177,6 +183,8 @@ Assert-Contains $readmeZh "README.md" `
   "Chinese README must link back to the English README"
 Assert-Contains $readmeZh "--accept-upstream-license" `
   "Chinese README must document explicit license acknowledgement"
+Assert-Contains $readmeZh "plugins/aTrustCore/libaTrustCore.so" `
+  "Chinese README must explain aTrust package validation"
 Assert-Contains $design "does not redistribute Sangfor aTrust binaries" `
   "design doc must state the aTrust redistribution boundary"
 Assert-Contains $design "COPY atrust-lite-root/ /" `
@@ -189,6 +197,8 @@ Assert-Contains $design "does not embed a fixed upstream package URL" `
   "design doc must keep aTrust package URLs user-supplied"
 Assert-Contains $design "GitHub Release artifacts" `
   "design doc must state the release artifact boundary"
+Assert-Contains $design "payload validation happen during" `
+  "design doc must distinguish URL preflight from install-time package validation"
 Assert-NotContains $readme "microsocks" `
   "README must not document the removed microsocks dependency"
 
@@ -209,6 +219,12 @@ Assert-Contains $doctor "--atrust-deb" `
   "doctor must validate local deb input"
 Assert-Contains $doctor "--atrust-url" `
   "doctor must validate URL input"
+Assert-Contains $doctor "--sha256" `
+  "doctor must support SHA-256 package validation"
+Assert-Contains $doctor "aTrust deb is a readable Debian package" `
+  "doctor must validate local deb package readability"
+Assert-Contains $doctor "require_deb_path" `
+  "doctor must validate local deb aTrust payload paths"
 Assert-Contains $doctor "--supervisor-bin" `
   "doctor must validate prebuilt supervisor input"
 Assert-Contains $doctor "supervisor GLIBC_" `
@@ -226,8 +242,12 @@ Assert-Contains $initRuntime "--sha256" `
   "initializer must support SHA-256 verification"
 Assert-Contains $initRuntime "--accept-upstream-license" `
   "initializer must require license acknowledgement"
+Assert-Contains $initRuntime "--sha256 must be a 64-character hex digest" `
+  "initializer must validate SHA-256 shape"
 Assert-Contains $initRuntime "/usr/share/sangfor/aTrust/resources/bin" `
   "initializer must copy the aTrust runtime binaries"
+Assert-Contains $initRuntime "plugins/aTrustCore/libaTrustCore.so" `
+  "initializer must require the aTrustCore runtime library"
 Assert-Contains $initRuntime "resources/app" `
   "initializer must prune GUI app resources"
 Assert-Contains $initRuntime "resources/shell" `
@@ -339,7 +359,7 @@ Assert-Contains $installHost "ln -sfn /dev/null /etc/systemd/system/atrust-vpn.s
   "host-native installer must null-mask the legacy Docker gateway unit"
 Assert-Contains $installHost "disable --now docker.socket" `
   "host-native installer must disable Docker socket activation"
-Assert-Contains $installHost "    curl \" `
+Assert-Contains $installHost '    curl' `
   "host-native installer must install curl for optional in-tunnel keepalive"
 Assert-Contains $installHost 'copy_elf_deps_to_root "${curl_bin}"' `
   "host-native installer must copy curl dependencies into the chroot"

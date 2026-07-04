@@ -9,6 +9,7 @@ Usage:
 Options:
   --atrust-deb <path>       Official aTrust Linux .deb to validate.
   --atrust-url <https-url>  Official HTTPS aTrust .deb URL to validate.
+  --sha256 <hex>            Expected upstream deb SHA-256.
   --host-root <dir>         Existing host-native runtime root. Default: /opt/atrust-lite-host-root.
   --supervisor-bin <path>   Prebuilt atrust-lite-supervisor binary to validate.
   --runtime-env <path>      Host runtime env file. Default: /etc/atrust-vpn/runtime.env.
@@ -23,6 +24,7 @@ HOST_ROOT="/opt/atrust-lite-host-root"
 RUNTIME_ENV_FILE="/etc/atrust-vpn/runtime.env"
 ATRUST_DEB=""
 ATRUST_URL=""
+SHA256=""
 SUPERVISOR_BIN=""
 STRICT=0
 failures=0
@@ -40,6 +42,11 @@ while [[ $# -gt 0 ]]; do
     --atrust-url)
       [[ $# -ge 2 ]] || { echo "doctor: --atrust-url requires a URL" >&2; exit 2; }
       ATRUST_URL="$2"
+      shift 2
+      ;;
+    --sha256)
+      [[ $# -ge 2 ]] || { echo "doctor: --sha256 requires a hex digest" >&2; exit 2; }
+      SHA256="$2"
       shift 2
       ;;
     --host-root)
@@ -90,6 +97,65 @@ have_cmd() {
   command -v "$1" >/dev/null 2>&1
 }
 
+validate_sha256_arg() {
+  [[ "$1" =~ ^[0-9a-fA-F]{64}$ ]] || fail "--sha256 must be a 64-character hex digest"
+}
+
+verify_deb_sha256() {
+  local deb="$1"
+  local actual
+  if [[ -z "${SHA256}" ]]; then
+    warn "no --sha256 supplied; package identity is not pinned"
+    return
+  fi
+  if ! have_cmd sha256sum; then
+    fail "sha256sum is required for --sha256"
+    return
+  fi
+  actual="$(sha256sum "${deb}" | awk '{print $1}')"
+  if [[ "${actual,,}" == "${SHA256,,}" ]]; then
+    ok "aTrust deb SHA-256 matches"
+  else
+    fail "aTrust deb SHA-256 mismatch: expected ${SHA256}, got ${actual}"
+  fi
+}
+
+require_deb_path() {
+  local listing="$1"
+  local path="$2"
+  local label="$3"
+  if grep -Fq ".${path}" <<<"${listing}" || grep -Fq " ${path}" <<<"${listing}"; then
+    ok "aTrust deb contains ${label}"
+  else
+    fail "aTrust deb missing ${path}"
+  fi
+}
+
+inspect_atrust_deb() {
+  local deb="$1"
+  local listing
+  if have_cmd dpkg-deb; then
+    if ! listing="$(dpkg-deb -c "${deb}" 2>/dev/null)"; then
+      fail "aTrust deb is not a readable Debian package"
+      return
+    fi
+    ok "aTrust deb is a readable Debian package"
+    require_deb_path "${listing}" "/usr/share/sangfor/aTrust/resources/bin/aTrustAgent" "aTrustAgent"
+    require_deb_path "${listing}" "/usr/share/sangfor/aTrust/resources/bin/aTrustXtunnel-64" "aTrustXtunnel-64"
+    require_deb_path "${listing}" "/usr/share/sangfor/aTrust/resources/bin/libaTrustSDK.so" "libaTrustSDK.so"
+    require_deb_path "${listing}" "/usr/share/sangfor/aTrust/resources/bin/plugins/aTrustCore/libaTrustCore.so" "aTrustCore plugin"
+  elif have_cmd ar; then
+    if ar t "${deb}" 2>/dev/null | grep -Eq '^data[.]tar[.]'; then
+      ok "aTrust deb contains a data archive"
+      warn "dpkg-deb is missing; doctor cannot inspect aTrust payload paths before install"
+    else
+      fail "aTrust deb is not a readable Debian archive"
+    fi
+  else
+    fail "dpkg-deb or ar is required to inspect --atrust-deb"
+  fi
+}
+
 glibc_max() {
   strings "$1" 2>/dev/null |
     sed -n 's/^GLIBC_//p' |
@@ -125,6 +191,10 @@ for cmd in bash install ldd readlink sed awk grep sort strings; do
   fi
 done
 
+if [[ -n "${SHA256}" ]]; then
+  validate_sha256_arg "${SHA256}"
+fi
+
 if have_cmd systemctl && [[ -d /run/systemd/system || -d /etc/systemd/system ]]; then
   ok "systemd is available"
 else
@@ -148,6 +218,8 @@ if [[ -n "${ATRUST_DEB}" && -n "${ATRUST_URL}" ]]; then
 elif [[ -n "${ATRUST_DEB}" ]]; then
   if [[ -f "${ATRUST_DEB}" ]]; then
     ok "aTrust deb exists: ${ATRUST_DEB}"
+    verify_deb_sha256 "${ATRUST_DEB}"
+    inspect_atrust_deb "${ATRUST_DEB}"
   else
     fail "aTrust deb not found: ${ATRUST_DEB}"
   fi
@@ -160,6 +232,11 @@ elif [[ -n "${ATRUST_URL}" ]]; then
     ok "found downloader for --atrust-url"
   else
     fail "curl or wget is required for --atrust-url"
+  fi
+  if [[ -n "${SHA256}" ]]; then
+    ok "expected SHA-256 supplied for install-time URL verification"
+  else
+    warn "no --sha256 supplied; URL package identity is not pinned"
   fi
 else
   warn "no aTrust package input supplied; pass --atrust-deb or --atrust-url before install"

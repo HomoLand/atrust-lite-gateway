@@ -51,17 +51,35 @@ operator script -> Rust supervisor API -> aTrust SDK/Core/Xtunnel -> embedded SO
 
 ```bash
 sudo bash scripts/doctor-atrust-lite.sh \
-  --atrust-deb ./aTrustInstaller_amd64.deb
+  --atrust-deb ./aTrustInstaller_amd64.deb \
+  --sha256 <expected-sha256>
 ```
 
 如果使用 URL 初始化：
 
 ```bash
 sudo bash scripts/doctor-atrust-lite.sh \
-  --atrust-url https://example.invalid/aTrustInstaller_amd64.deb
+  --atrust-url https://example.invalid/aTrustInstaller_amd64.deb \
+  --sha256 <expected-sha256>
 ```
 
 URL 由用户本地传入。本项目不会硬编码深信服下载地址，也不会镜像 aTrust 包。
+
+## 包校验
+
+如果传入本地 `--atrust-deb`，doctor 会检查文件是否存在、可选的 `--sha256`
+是否匹配、是否是可读取的 Debian 包，并检查包里是否包含预期的 aTrust
+SDK/Core payload 路径：
+
+- `/usr/share/sangfor/aTrust/resources/bin/aTrustAgent`
+- `/usr/share/sangfor/aTrust/resources/bin/aTrustXtunnel-64`
+- `/usr/share/sangfor/aTrust/resources/bin/libaTrustSDK.so`
+- `/usr/share/sangfor/aTrust/resources/bin/plugins/aTrustCore/libaTrustCore.so`
+
+如果传入 `--atrust-url`，doctor 不会下载包；它只检查 URL 必须是 HTTPS、
+本机有下载工具、传入的 SHA-256 格式正确。安装和镜像构建流程会在用户本地
+下载、校验 SHA-256、解包、检查必要 aTrust 文件、裁剪 GUI 资源，并在生成
+runtime root 前检查共享库依赖是否完整。
 
 ## 预编译 Supervisor
 

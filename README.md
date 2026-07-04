@@ -53,18 +53,38 @@ Run the doctor on the target Linux gateway before installing:
 
 ```bash
 sudo bash scripts/doctor-atrust-lite.sh \
-  --atrust-deb ./aTrustInstaller_amd64.deb
+  --atrust-deb ./aTrustInstaller_amd64.deb \
+  --sha256 <expected-sha256>
 ```
 
 For URL-based local initialization:
 
 ```bash
 sudo bash scripts/doctor-atrust-lite.sh \
-  --atrust-url https://example.invalid/aTrustInstaller_amd64.deb
+  --atrust-url https://example.invalid/aTrustInstaller_amd64.deb \
+  --sha256 <expected-sha256>
 ```
 
 The URL is intentionally user-supplied. This project does not hard-code a
 Sangfor download URL or mirror aTrust packages.
+
+## Package Validation
+
+For a local `--atrust-deb`, the doctor checks that the file exists, optionally
+matches `--sha256`, is a readable Debian package, and contains the expected
+aTrust SDK/Core payload paths:
+
+- `/usr/share/sangfor/aTrust/resources/bin/aTrustAgent`
+- `/usr/share/sangfor/aTrust/resources/bin/aTrustXtunnel-64`
+- `/usr/share/sangfor/aTrust/resources/bin/libaTrustSDK.so`
+- `/usr/share/sangfor/aTrust/resources/bin/plugins/aTrustCore/libaTrustCore.so`
+
+For `--atrust-url`, the doctor does not download the package. It only validates
+that the URL is HTTPS, a downloader exists, and the provided SHA-256 is shaped
+correctly. The install and image-build flows then download locally, verify the
+SHA-256, extract the package, fail if the required aTrust files are missing,
+prune GUI resources, and check shared-library completeness before producing a
+runtime root.
 
 ## Prebuilt Supervisor
 
