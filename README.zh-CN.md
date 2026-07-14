@@ -37,11 +37,12 @@ operator script -> Rust supervisor API -> aTrust SDK/Core/Xtunnel -> embedded SO
 
 - 一台 Linux gateway host，具备 systemd、iptables 和 `/dev/net/tun`。
 - 已授权访问上游深信服 aTrust Linux `.deb`。
-- 构建/安装主机上有 Rust `rustc`；或者传入已编译的 `atrust-lite-supervisor`。
+- 构建/安装主机上有 Rust `rustc` 和 C linker；或者传入已编译的
+  `atrust-lite-supervisor`。预编译路径不会在 gateway 上留下编译工具链。
 - scratch 或本机运行的 runtime root 需要构建/安装主机提供常见 aTrust 共享库依赖，
   例如 `libx11-6`、`libxtst6`、`libproxy1v5`、`libharfbuzz0b`、`libgl1`
-  和 `curl`。
-  host-native installer 会在 apt 系统上自动安装这些包。
+  等。host-native installer 会在 apt 系统上自动安装这些包；使用 URL 初始化时，
+  构建主机还需要 `curl` 或 `wget`。
 - 只有选择镜像部署时才需要 Docker。
 - 只有使用 Windows 侧操作脚本时才需要 PowerShell 和 OpenSSH。
 
@@ -133,15 +134,27 @@ ATRUST_PASSWORD=change-me
 ATRUST_HELPER_TOKEN=change-me
 ```
 
-可选 keepalive 流量可以写在 `/etc/atrust-vpn/runtime.env`。这里应使用适合定期
-访问的内网 URL；supervisor 会在数据面健康后通过内置 SOCKS 路径访问它。
+可选 keepalive 流量可以写在 `/etc/atrust-vpn/runtime.env`。这里应使用适合定期接收
+匿名 `GET` 的内网 URL。数据面健康后，Rust supervisor 会建立 SOCKS 隧道、发送
+真实请求并验证 HTTP 状态行；HTTPS 证书使用 runtime CA bundle 校验。它不跟随重定向，
+也不要求 runtime 内包含 curl。
 
 ```dotenv
 ATRUST_KEEPALIVE_URLS=https://internal.example.com/
 ATRUST_KEEPALIVE_INTERVAL_SECONDS=60
 ATRUST_KEEPALIVE_TIMEOUT_SECONDS=8
-ATRUST_KEEPALIVE_METHOD=GET
 ```
+
+内置 SOCKS 默认最多接受 256 个外部客户端；未完成握手 10 秒后释放槽位，已建立的
+空闲转发 120 秒后结束。可以在同一个 runtime env 文件里通过
+`ATRUST_SOCKS_MAX_CLIENTS`、`ATRUST_SOCKS_HANDSHAKE_TIMEOUT_SECONDS` 和
+`ATRUST_SOCKS_IO_TIMEOUT_SECONDS` 覆盖这些值。
+
+本机安装还会启用每小时执行的日志清理 timer。已关闭的 aTrust 日志最多保留 7 天，
+并限制在 256 MiB；supervisor 状态日志限制在 64 MiB。正在写入或最近 10 分钟修改的
+文件不会被删除，journald 持久日志限制在 64 MiB。可以在
+`/etc/atrust-vpn/runtime.env` 中通过 `ATRUST_VENDOR_LOG_MAX_BYTES`、
+`ATRUST_STATE_LOG_MAX_BYTES` 和 `ATRUST_LOG_MAX_AGE_DAYS` 覆盖文件日志策略。
 
 ## 本地构建镜像
 
@@ -215,8 +228,8 @@ npm run build-image -- -HostName <gateway-host> -User <ssh-user> `
 - `rustc is required`：安装 Rust，或传入兼容的 `--supervisor-bin`。
 - `compiled supervisor requires GLIBC_*`：用更旧兼容的 userspace 重新编译，或使用
   匹配 runtime root 的 release binary。
-- `curl binary missing` 或 keepalive 失败：重新运行 host-native installer，让
-  `/usr/bin/curl` 和非 glibc 依赖进入 runtime root。
+- keepalive 失败：确认 URL 使用 `http://` 或 `https://`，能在 aTrust 内解析、接受
+  HTTP `GET`；HTTPS 目标的证书还必须受 runtime CA bundle 信任。
 - host-native 模式下 Docker 被拉起：检查并停用遗留的本地 Docker 相关 unit，尤其是
   `atrust-openclash-route-sync.*`。
 - `dataPlane.status` 是 `unhealthy`：检查 DNS/SOCKS 健康探测目标和 aTrust tunnel

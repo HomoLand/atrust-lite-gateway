@@ -63,7 +63,7 @@ libraries, extracted runtime roots, credentials, or images.
 Recent aTrust Linux packages place vendor libraries such as Boost under
 `/usr/share/sangfor/aTrust/resources/lib` and also rely on a small set of distro
 shared libraries, including `libx11-6`, `libxtst6`, `libproxy1v5`,
-`libharfbuzz0b`, `libgl1`, and `curl` on Debian/Ubuntu-family systems. The
+`libharfbuzz0b`, and `libgl1` on Debian/Ubuntu-family systems. The
 initializer copies host-provided shared libraries into scratch or host-native
 runtime roots and fails fast if required libraries are still missing. The slim
 image recipe installs those distro libraries in the final Debian base.
@@ -125,6 +125,12 @@ persistent state root into the runtime chroot, then executes:
 The default persistent state root is `/srv/atrust-vpn/root`; inside the chroot
 it appears as `/root`.
 
+The host installer enables `atrust-lite-log-prune.timer`. It removes only
+closed `*.log*` files, protects recently modified files, and enforces bounded
+age and size for vendor and supervisor logs. A journald drop-in bounds system
+logs independently. Neither policy removes credentials or aTrust session
+state.
+
 ## Configuration
 
 Common workstation variables:
@@ -143,15 +149,23 @@ Runtime values:
   used before the tunnel is up.
 - `ATRUST_BOOTSTRAP_HOSTS`, `ATRUST_STATIC_HOSTS`: optional bootstrap host
   entries.
+- `ATRUST_SOCKS_MAX_CLIENTS`: maximum concurrent external SOCKS clients;
+  defaults to `256`. Loopback health probes remain available at this limit.
+- `ATRUST_SOCKS_HANDSHAKE_TIMEOUT_SECONDS`: timeout for an incomplete SOCKS
+  handshake; defaults to `10` so half-open clients release capacity quickly.
+- `ATRUST_SOCKS_IO_TIMEOUT_SECONDS`: idle timeout for an established relay;
+  defaults to `120`.
 - `ATRUST_WATCHDOG_INTERVAL_SECONDS`: stale-session check interval; set to `0`
   to disable.
-- `ATRUST_KEEPALIVE_URLS`: optional comma- or whitespace-separated URLs to
-  request through the embedded SOCKS path after health checks pass.
+- `ATRUST_KEEPALIVE_URLS`: optional comma- or whitespace-separated HTTP(S)
+  targets. After health checks pass, the Rust supervisor opens a SOCKS tunnel,
+  sends an unauthenticated `GET`, and requires a valid HTTP status line. HTTPS
+  uses the runtime OpenSSL library and CA bundle; no external HTTP client is
+  bundled.
 - `ATRUST_KEEPALIVE_INTERVAL_SECONDS`: keepalive interval; set to `0` to
   disable.
-- `ATRUST_KEEPALIVE_TIMEOUT_SECONDS`: curl timeout for each keepalive request.
-- `ATRUST_KEEPALIVE_METHOD`: HTTP method for keepalive requests; defaults to
-  `GET`.
+- `ATRUST_KEEPALIVE_TIMEOUT_SECONDS`: socket timeout for SOCKS, TLS, and HTTP
+  operations for each keepalive target.
 
 Credentials, helper tokens, OTP values, internal endpoints, router keys, and
 deployment-only domains must stay in local root-only files, local shell

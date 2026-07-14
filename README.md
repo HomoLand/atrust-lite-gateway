@@ -38,12 +38,14 @@ operator script -> Rust supervisor API -> aTrust SDK/Core/Xtunnel -> embedded SO
 
 - A Linux gateway host with systemd, iptables, and `/dev/net/tun`.
 - Licensed access to the upstream Sangfor aTrust Linux `.deb`.
-- Rust `rustc` on the build/install host, unless you pass a prebuilt
-  `atrust-lite-supervisor` binary.
+- Rust `rustc` plus a C linker on the build/install host, unless you pass a
+  prebuilt `atrust-lite-supervisor` binary. The prebuilt path leaves no compiler
+  toolchain on the gateway.
 - For scratch or host-native runtime roots, the build/install host must provide
   common aTrust shared-library dependencies such as `libx11-6`, `libxtst6`,
-  `libproxy1v5`, `libharfbuzz0b`, `libgl1`, and `curl`. The host-native
-  installer installs these automatically on apt-based systems.
+  `libproxy1v5`, `libharfbuzz0b`, and `libgl1`. The host-native installer
+  installs these automatically on apt-based systems. URL-based initialization
+  additionally needs host-side `curl` or `wget`.
 - Docker only if you choose the image deployment path.
 - PowerShell and OpenSSH only if you use the Windows-side operator scripts.
 
@@ -140,15 +142,30 @@ ATRUST_HELPER_TOKEN=change-me
 ```
 
 Optional keepalive traffic can be configured in `/etc/atrust-vpn/runtime.env`.
-Use an internal URL that is safe to touch periodically; it is requested through
-the embedded SOCKS path after the data plane is healthy.
+Use an internal endpoint that is safe to receive an unauthenticated `GET`
+periodically. After the data plane is healthy, the Rust supervisor opens a SOCKS
+tunnel, sends the request, and requires a valid HTTP status line. HTTPS endpoints
+are verified against the runtime CA bundle. Redirects are not followed, and curl
+is not required in the runtime.
 
 ```dotenv
 ATRUST_KEEPALIVE_URLS=https://internal.example.com/
 ATRUST_KEEPALIVE_INTERVAL_SECONDS=60
 ATRUST_KEEPALIVE_TIMEOUT_SECONDS=8
-ATRUST_KEEPALIVE_METHOD=GET
 ```
+
+The embedded SOCKS server defaults to 256 external clients, a 10-second
+incomplete-handshake timeout, and a 120-second idle relay timeout. These can be
+overridden with `ATRUST_SOCKS_MAX_CLIENTS`,
+`ATRUST_SOCKS_HANDSHAKE_TIMEOUT_SECONDS`, and
+`ATRUST_SOCKS_IO_TIMEOUT_SECONDS` in the same runtime environment file.
+
+The host installer also enables an hourly log-prune timer. Closed aTrust logs
+are retained for at most 7 days and capped at 256 MiB; supervisor state logs
+are capped at 64 MiB. Recently modified and open files are never removed.
+Persistent journald storage is capped at 64 MiB. Override the file caps with
+`ATRUST_VENDOR_LOG_MAX_BYTES`, `ATRUST_STATE_LOG_MAX_BYTES`, and
+`ATRUST_LOG_MAX_AGE_DAYS` in `/etc/atrust-vpn/runtime.env`.
 
 ## Local Image Build
 
@@ -224,9 +241,9 @@ npm run build-image -- -HostName <gateway-host> -User <ssh-user> `
   `--supervisor-bin` with a compatible prebuilt supervisor.
 - `compiled supervisor requires GLIBC_*`: rebuild the supervisor on an older
   compatible userspace, or use a release binary built for your runtime root.
-- `curl binary missing` or keepalive failures: run the host-native installer
-  again so `/usr/bin/curl` and its non-glibc dependencies are copied into the
-  runtime root.
+- keepalive failures: verify that each configured URL uses `http://` or
+  `https://`, resolves inside aTrust, accepts an HTTP `GET`, and (for HTTPS) has
+  a certificate trusted by the runtime CA bundle.
 - Docker starts unexpectedly in host-native mode: disable legacy local units
   that reference Docker, especially `atrust-openclash-route-sync.*`.
 - `dataPlane.status` is `unhealthy`: check the configured DNS/SOCKS health

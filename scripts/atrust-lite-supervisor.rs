@@ -4,7 +4,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::mem;
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, TcpListener, TcpStream, ToSocketAddrs};
-use std::os::raw::{c_char, c_int, c_uchar, c_void};
+use std::os::raw::{c_char, c_int, c_long, c_uchar, c_void};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -23,11 +24,14 @@ const DEFAULT_VPN_ROOT: &str = "/usr/share/sangfor/aTrust";
 const DEFAULT_VPN_BIN: &str = "/usr/share/sangfor/aTrust/resources/bin";
 const DEFAULT_SOCKS_GATE_STATE_FILE: &str = "/root/.atrust-lite/socks-gate.state";
 const DEFAULT_STATE_DIR: &str = "/root/.atrust-lite";
+const DEFAULT_CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
 
 const AUTH_OK: c_int = 0;
 const AUTH_SMS: c_int = 2;
 const RTLD_NOW: c_int = 2;
 const RTLD_GLOBAL: c_int = 0x100;
+const SSL_VERIFY_PEER: c_int = 0x01;
+const SSL_CTRL_SET_TLSEXT_HOSTNAME: c_int = 55;
 const SIGTERM: c_int = 15;
 const SIGINT: c_int = 2;
 const WNOHANG: c_int = 1;
@@ -39,17 +43,41 @@ type AtrustInitial = unsafe extern "C" fn(*const c_char) -> c_int;
 type AtrustUninitial = unsafe extern "C" fn();
 type AtrustFree = unsafe extern "C" fn(*mut c_void);
 type AtrustQueryStatus = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
-type AtrustLoginPwd =
-    unsafe extern "C" fn(*const c_char, *const c_char, c_uchar, *mut c_int, *mut *mut c_void) -> c_int;
+type AtrustLoginPwd = unsafe extern "C" fn(
+    *const c_char,
+    *const c_char,
+    c_uchar,
+    *mut c_int,
+    *mut *mut c_void,
+) -> c_int;
 type AtrustFetchSms = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
 type AtrustLoginSms = unsafe extern "C" fn(*const c_char, *mut c_int, *mut *mut c_void) -> c_int;
 type AtrustLogout = unsafe extern "C" fn() -> c_int;
+type TlsClientMethod = unsafe extern "C" fn() -> *const c_void;
+type SslCtxNew = unsafe extern "C" fn(*const c_void) -> *mut c_void;
+type SslCtxFree = unsafe extern "C" fn(*mut c_void);
+type SslCtxLoadVerifyLocations =
+    unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int;
+type SslCtxSetVerify = unsafe extern "C" fn(*mut c_void, c_int, *mut c_void);
+type SslNew = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+type SslFree = unsafe extern "C" fn(*mut c_void);
+type SslSetFd = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type SslCtrl = unsafe extern "C" fn(*mut c_void, c_int, c_long, *mut c_void) -> c_long;
+type SslSet1Host = unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int;
+type SslGet0Param = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+type X509VerifyParamSet1IpAsc = unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int;
+type SslConnect = unsafe extern "C" fn(*mut c_void) -> c_int;
+type SslWrite = unsafe extern "C" fn(*mut c_void, *const c_void, c_int) -> c_int;
+type SslRead = unsafe extern "C" fn(*mut c_void, *mut c_void, c_int) -> c_int;
+type SslGetError = unsafe extern "C" fn(*const c_void, c_int) -> c_int;
+type SslShutdown = unsafe extern "C" fn(*mut c_void) -> c_int;
 
 #[link(name = "dl")]
 extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn dlerror() -> *const c_char;
+    fn dlclose(handle: *mut c_void) -> c_int;
 }
 
 extern "C" {
@@ -81,6 +109,7 @@ struct Config {
     socks_gate_state_file: String,
     socks_port: u16,
     socks_max_clients: usize,
+    socks_handshake_timeout_seconds: u64,
     socks_io_timeout_seconds: u64,
     sdk_api_log: String,
     pending_sms_ttl_seconds: i64,
@@ -98,8 +127,6 @@ struct Config {
     keepalive_urls: String,
     keepalive_interval_seconds: u64,
     keepalive_timeout_seconds: u64,
-    keepalive_method: String,
-    keepalive_curl_bin: String,
 }
 
 impl Config {
@@ -109,20 +136,36 @@ impl Config {
             server: env_value("ATRUST_SERVER", ""),
             helper_env_file: env_value("ATRUST_HELPER_ENV_FILE", DEFAULT_HELPER_ENV_FILE),
             bind_addr: env_value("ATRUST_HELPER_BIND", "0.0.0.0"),
-            port: env_value("ATRUST_HELPER_PORT", "54680").parse().unwrap_or(54680),
+            port: env_value("ATRUST_HELPER_PORT", "54680")
+                .parse()
+                .unwrap_or(54680),
             token: String::new(),
             username: String::new(),
             password: String::new(),
             domain: env_value("ATRUST_DOMAIN", ""),
-            connected_signal_file: env_value("ATRUST_CONNECTED_SIGNAL_FILE", DEFAULT_CONNECTED_SIGNAL_FILE),
+            connected_signal_file: env_value(
+                "ATRUST_CONNECTED_SIGNAL_FILE",
+                DEFAULT_CONNECTED_SIGNAL_FILE,
+            ),
             vpn_root: env_value("VPN_ROOT", DEFAULT_VPN_ROOT),
             vpn_bin: env_value("VPN_BIN", DEFAULT_VPN_BIN),
             socks_bind: env_value("ATRUST_SOCKS_BIND", "0.0.0.0"),
-            socks_gate_state_file: env_value("ATRUST_SOCKS_GATE_STATE_FILE", DEFAULT_SOCKS_GATE_STATE_FILE),
-            socks_port: env_value("ATRUST_SOCKS_PORT", "1080").parse().unwrap_or(1080),
-            socks_max_clients: env_value("ATRUST_SOCKS_MAX_CLIENTS", "128")
+            socks_gate_state_file: env_value(
+                "ATRUST_SOCKS_GATE_STATE_FILE",
+                DEFAULT_SOCKS_GATE_STATE_FILE,
+            ),
+            socks_port: env_value("ATRUST_SOCKS_PORT", "1080")
                 .parse()
-                .unwrap_or(128),
+                .unwrap_or(1080),
+            socks_max_clients: env_value("ATRUST_SOCKS_MAX_CLIENTS", "256")
+                .parse()
+                .unwrap_or(256),
+            socks_handshake_timeout_seconds: env_value(
+                "ATRUST_SOCKS_HANDSHAKE_TIMEOUT_SECONDS",
+                "10",
+            )
+            .parse()
+            .unwrap_or(10),
             socks_io_timeout_seconds: env_value("ATRUST_SOCKS_IO_TIMEOUT_SECONDS", "120")
                 .parse()
                 .unwrap_or(120),
@@ -141,7 +184,10 @@ impl Config {
                 .parse()
                 .unwrap_or(5),
             health_dns_probe_host: env_value("ATRUST_HEALTH_DNS_PROBE_HOST", ""),
-            health_dns_query_bin: env_value("ATRUST_HEALTH_DNS_QUERY_BIN", "/opt/atrust-lite/atrust-dns-query"),
+            health_dns_query_bin: env_value(
+                "ATRUST_HEALTH_DNS_QUERY_BIN",
+                "/opt/atrust-lite/atrust-dns-query",
+            ),
             health_dns_upstream_host: env_value("ATRUST_HEALTH_DNS_UPSTREAM_HOST", "198.18.255.1"),
             health_dns_upstream_port: env_value("ATRUST_HEALTH_DNS_UPSTREAM_PORT", "53")
                 .parse()
@@ -158,8 +204,6 @@ impl Config {
             keepalive_timeout_seconds: env_value("ATRUST_KEEPALIVE_TIMEOUT_SECONDS", "8")
                 .parse()
                 .unwrap_or(8),
-            keepalive_method: env_value("ATRUST_KEEPALIVE_METHOD", "GET"),
-            keepalive_curl_bin: env_value("ATRUST_KEEPALIVE_CURL_BIN", "/usr/bin/curl"),
         };
         cfg.load_env_file();
         if let Ok(value) = env::var("ATRUST_HELPER_TOKEN") {
@@ -215,8 +259,9 @@ impl Config {
             "ATRUST_SOCKS_BIND" => self.socks_bind = value,
             "ATRUST_SOCKS_PORT" => self.socks_port = value.parse().unwrap_or(1080),
             "ATRUST_SOCKS_GATE_STATE_FILE" => self.socks_gate_state_file = value,
-            "ATRUST_SOCKS_MAX_CLIENTS" => {
-                self.socks_max_clients = value.parse().unwrap_or(128)
+            "ATRUST_SOCKS_MAX_CLIENTS" => self.socks_max_clients = value.parse().unwrap_or(256),
+            "ATRUST_SOCKS_HANDSHAKE_TIMEOUT_SECONDS" => {
+                self.socks_handshake_timeout_seconds = value.parse().unwrap_or(10)
             }
             "ATRUST_SOCKS_IO_TIMEOUT_SECONDS" => {
                 self.socks_io_timeout_seconds = value.parse().unwrap_or(120)
@@ -252,8 +297,6 @@ impl Config {
             "ATRUST_KEEPALIVE_TIMEOUT_SECONDS" => {
                 self.keepalive_timeout_seconds = value.parse().unwrap_or(8)
             }
-            "ATRUST_KEEPALIVE_METHOD" => self.keepalive_method = value,
-            "ATRUST_KEEPALIVE_CURL_BIN" => self.keepalive_curl_bin = value,
             _ => {}
         }
     }
@@ -376,6 +419,204 @@ impl Sdk {
     }
 }
 
+struct OpenSslApi {
+    handle: *mut c_void,
+    tls_client_method: TlsClientMethod,
+    ctx_new: SslCtxNew,
+    ctx_free: SslCtxFree,
+    ctx_load_verify_locations: SslCtxLoadVerifyLocations,
+    ctx_set_verify: SslCtxSetVerify,
+    ssl_new: SslNew,
+    ssl_free: SslFree,
+    ssl_set_fd: SslSetFd,
+    ssl_ctrl: SslCtrl,
+    ssl_set1_host: SslSet1Host,
+    ssl_get0_param: SslGet0Param,
+    x509_verify_param_set1_ip_asc: X509VerifyParamSet1IpAsc,
+    ssl_connect: SslConnect,
+    ssl_write: SslWrite,
+    ssl_read: SslRead,
+    ssl_get_error: SslGetError,
+    ssl_shutdown: SslShutdown,
+}
+
+impl OpenSslApi {
+    fn load() -> Result<Self, String> {
+        let mut failures = Vec::new();
+        let mut handle = ptr::null_mut();
+        for library in ["libssl.so.1.1", "libssl.so.3", "libssl.so"] {
+            let c_library = CString::new(library).expect("static OpenSSL library name");
+            handle = unsafe { dlopen(c_library.as_ptr(), RTLD_NOW) };
+            if !handle.is_null() {
+                break;
+            }
+            failures.push(format!("{}: {}", library, dl_error()));
+        }
+        if handle.is_null() {
+            return Err(format!("could not load OpenSSL ({})", failures.join("; ")));
+        }
+
+        let result = (|| {
+            Ok(Self {
+                handle,
+                tls_client_method: load_symbol(handle, "TLS_client_method")?,
+                ctx_new: load_symbol(handle, "SSL_CTX_new")?,
+                ctx_free: load_symbol(handle, "SSL_CTX_free")?,
+                ctx_load_verify_locations: load_symbol(handle, "SSL_CTX_load_verify_locations")?,
+                ctx_set_verify: load_symbol(handle, "SSL_CTX_set_verify")?,
+                ssl_new: load_symbol(handle, "SSL_new")?,
+                ssl_free: load_symbol(handle, "SSL_free")?,
+                ssl_set_fd: load_symbol(handle, "SSL_set_fd")?,
+                ssl_ctrl: load_symbol(handle, "SSL_ctrl")?,
+                ssl_set1_host: load_symbol(handle, "SSL_set1_host")?,
+                ssl_get0_param: load_symbol(handle, "SSL_get0_param")?,
+                x509_verify_param_set1_ip_asc: load_symbol(
+                    handle,
+                    "X509_VERIFY_PARAM_set1_ip_asc",
+                )?,
+                ssl_connect: load_symbol(handle, "SSL_connect")?,
+                ssl_write: load_symbol(handle, "SSL_write")?,
+                ssl_read: load_symbol(handle, "SSL_read")?,
+                ssl_get_error: load_symbol(handle, "SSL_get_error")?,
+                ssl_shutdown: load_symbol(handle, "SSL_shutdown")?,
+            })
+        })();
+        if result.is_err() {
+            unsafe {
+                dlclose(handle);
+            }
+        }
+        result
+    }
+
+    fn send_request(&self, stream: &TcpStream, host: &str, request: &[u8]) -> Result<(), String> {
+        if !Path::new(DEFAULT_CA_BUNDLE).is_file() {
+            return Err(format!("TLS CA bundle is missing: {}", DEFAULT_CA_BUNDLE));
+        }
+        let method = unsafe { (self.tls_client_method)() };
+        let ctx = unsafe { (self.ctx_new)(method) };
+        if ctx.is_null() {
+            return Err("TLS context creation failed".to_string());
+        }
+        let result = self.send_request_with_ctx(ctx, stream, host, request);
+        unsafe {
+            (self.ctx_free)(ctx);
+        }
+        result
+    }
+
+    fn send_request_with_ctx(
+        &self,
+        ctx: *mut c_void,
+        stream: &TcpStream,
+        host: &str,
+        request: &[u8],
+    ) -> Result<(), String> {
+        let ca_bundle = CString::new(DEFAULT_CA_BUNDLE).expect("static CA bundle path");
+        let ca_loaded =
+            unsafe { (self.ctx_load_verify_locations)(ctx, ca_bundle.as_ptr(), ptr::null()) };
+        if ca_loaded != 1 {
+            return Err(format!(
+                "TLS could not load CA bundle {}",
+                DEFAULT_CA_BUNDLE
+            ));
+        }
+        unsafe {
+            (self.ctx_set_verify)(ctx, SSL_VERIFY_PEER, ptr::null_mut());
+        }
+
+        let ssl = unsafe { (self.ssl_new)(ctx) };
+        if ssl.is_null() {
+            return Err("TLS session creation failed".to_string());
+        }
+        let result = (|| {
+            let c_host =
+                CString::new(host).map_err(|_| "TLS host contains a NUL byte".to_string())?;
+            if host.parse::<std::net::IpAddr>().is_ok() {
+                let param = unsafe { (self.ssl_get0_param)(ssl) };
+                if param.is_null()
+                    || unsafe { (self.x509_verify_param_set1_ip_asc)(param, c_host.as_ptr()) } != 1
+                {
+                    return Err(format!(
+                        "TLS could not configure IP verification for {}",
+                        host
+                    ));
+                }
+            } else {
+                if unsafe { (self.ssl_set1_host)(ssl, c_host.as_ptr()) } != 1 {
+                    return Err(format!(
+                        "TLS could not configure hostname verification for {}",
+                        host
+                    ));
+                }
+                if unsafe {
+                    (self.ssl_ctrl)(
+                        ssl,
+                        SSL_CTRL_SET_TLSEXT_HOSTNAME,
+                        0,
+                        c_host.as_ptr() as *mut c_void,
+                    )
+                } != 1
+                {
+                    return Err(format!("TLS could not configure SNI for {}", host));
+                }
+            }
+            if unsafe { (self.ssl_set_fd)(ssl, stream.as_raw_fd()) } != 1 {
+                return Err("TLS could not attach the SOCKS socket".to_string());
+            }
+            let connected = unsafe { (self.ssl_connect)(ssl) };
+            if connected != 1 {
+                return Err(self.ssl_error("handshake", ssl, connected));
+            }
+
+            let mut written = 0;
+            while written < request.len() {
+                let remaining = request.len() - written;
+                let chunk = remaining.min(c_int::MAX as usize) as c_int;
+                let count = unsafe {
+                    (self.ssl_write)(ssl, request[written..].as_ptr() as *const c_void, chunk)
+                };
+                if count <= 0 {
+                    return Err(self.ssl_error("request write", ssl, count));
+                }
+                written += count as usize;
+            }
+
+            let mut response = [0u8; 4096];
+            let count = unsafe {
+                (self.ssl_read)(
+                    ssl,
+                    response.as_mut_ptr() as *mut c_void,
+                    response.len() as c_int,
+                )
+            };
+            if count <= 0 {
+                return Err(self.ssl_error("response read", ssl, count));
+            }
+            validate_http_response(&response[..count as usize])?;
+            let _ = unsafe { (self.ssl_shutdown)(ssl) };
+            Ok(())
+        })();
+        unsafe {
+            (self.ssl_free)(ssl);
+        }
+        result
+    }
+
+    fn ssl_error(&self, operation: &str, ssl: *mut c_void, result: c_int) -> String {
+        let code = unsafe { (self.ssl_get_error)(ssl, result) };
+        format!("TLS {} failed (SSL error {})", operation, code)
+    }
+}
+
+impl Drop for OpenSslApi {
+    fn drop(&mut self) {
+        unsafe {
+            dlclose(self.handle);
+        }
+    }
+}
+
 struct SocksServer {
     running: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -388,17 +629,25 @@ impl SocksServer {
         bind_addr: &str,
         port: u16,
         max_clients: usize,
+        handshake_timeout_seconds: u64,
         io_timeout_seconds: u64,
     ) -> Result<Self, String> {
         let bind = format!("{}:{}", bind_addr, port);
-        let listener = TcpListener::bind(&bind).map_err(|err| format!("bind {} failed: {}", bind, err))?;
+        let listener =
+            TcpListener::bind(&bind).map_err(|err| format!("bind {} failed: {}", bind, err))?;
         listener
             .set_nonblocking(true)
             .map_err(|err| format!("set nonblocking {} failed: {}", bind, err))?;
         let running = Arc::new(AtomicBool::new(true));
         let accept_running = Arc::clone(&running);
         let handle = thread::spawn(move || {
-            socks_accept_loop(listener, accept_running, max_clients, io_timeout_seconds)
+            socks_accept_loop(
+                listener,
+                accept_running,
+                max_clients,
+                handshake_timeout_seconds,
+                io_timeout_seconds,
+            )
         });
         Ok(Self {
             running,
@@ -486,7 +735,10 @@ impl Supervisor {
     }
 
     fn pending_sms(&self) -> bool {
-        self.sdk.as_ref().map(|sdk| sdk.pending_sms).unwrap_or(false)
+        self.sdk
+            .as_ref()
+            .map(|sdk| sdk.pending_sms)
+            .unwrap_or(false)
     }
 
     fn pending_sms_time_remaining(&mut self) -> i64 {
@@ -629,7 +881,11 @@ impl Supervisor {
             return failed_json("aTrust server is not configured", "missing-server", 0);
         }
         if self.cfg.username.is_empty() || self.cfg.password.is_empty() {
-            return failed_json("aTrust credentials are not configured", "missing-credentials", 0);
+            return failed_json(
+                "aTrust credentials are not configured",
+                "missing-credentials",
+                0,
+            );
         }
         if self.ensure_core_started() == "failed" {
             return failed_json("aTrust core failed to start", "core-start-failed", 0);
@@ -654,7 +910,11 @@ impl Supervisor {
                             err
                         ));
                         if self.ensure_core_started() == "failed" {
-                            return failed_json("aTrust core failed to start", "core-start-failed", 0);
+                            return failed_json(
+                                "aTrust core failed to start",
+                                "core-start-failed",
+                                0,
+                            );
                         }
                         if self.sdk_mut().is_err() {
                             return failed_json("aTrust SDK load failed", "sdk-load-failed", 0);
@@ -711,11 +971,11 @@ impl Supervisor {
             let code = match self.sdk_mut() {
                 Ok(sdk) => unsafe {
                     (sdk.login_pwd)(
-                    candidate_c.as_ptr(),
-                    password_c.as_ptr(),
-                    1,
-                    &mut next_auth,
-                    &mut data,
+                        candidate_c.as_ptr(),
+                        password_c.as_ptr(),
+                        1,
+                        &mut next_auth,
+                        &mut data,
                     )
                 },
                 Err(_) => return failed_json("aTrust SDK load failed", "sdk-load-failed", 0),
@@ -754,6 +1014,12 @@ impl Supervisor {
                 if connected.connected {
                     self.clear_pending_sms();
                     let socks = self.ensure_socks_proxy();
+                    if let Err(err) = self.refresh_socks_gate() {
+                        eprintln!(
+                            "data-plane health failed immediately after password login: {}",
+                            err
+                        );
+                    }
                     self.signal_connected_hook();
                     return format!(
                         "{{\"status\":\"connected\",\"message\":\"aTrust connected\",\"sdkCode\":{},\
@@ -835,6 +1101,12 @@ impl Supervisor {
                 if connected.connected {
                     self.clear_pending_sms();
                     let socks = self.ensure_socks_proxy();
+                    if let Err(err) = self.refresh_socks_gate() {
+                        eprintln!(
+                            "data-plane health failed immediately after SMS login: {}",
+                            err
+                        );
+                    }
                     self.signal_connected_hook();
                     return format!(
                         "{{\"status\":\"connected\",\"message\":\"aTrust connected\",\"sdkCode\":{},\
@@ -865,12 +1137,22 @@ impl Supervisor {
             if connected.connected {
                 self.clear_pending_sms();
                 let socks = self.ensure_socks_proxy();
+                if let Err(err) = self.refresh_socks_gate() {
+                    eprintln!(
+                        "data-plane health failed immediately after SMS login: {}",
+                        err
+                    );
+                }
                 self.signal_connected_hook();
                 return format!(
                     "{{\"status\":\"connected\",\"message\":\"aTrust connected\",\"sdkCode\":{},\
                      \"connected\":true,\"pendingSms\":false,\"userStatus\":{},\"tunnelStatus\":{},\
                      \"xtunnel\":{{\"status\":\"{}\"}},\"socks\":{{\"status\":\"{}\"}}}}",
-                    connected.sdk_code, connected.user_status, connected.tunnel_status, xtunnel, socks
+                    connected.sdk_code,
+                    connected.user_status,
+                    connected.tunnel_status,
+                    xtunnel,
+                    socks
                 );
             }
             return format!(
@@ -918,7 +1200,11 @@ impl Supervisor {
             Err(_) => return failed_json("aTrust SDK load failed", "sdk-load-failed", 0),
         };
         if init != 0 {
-            return failed_json("aTrust SDK initialization failed", "sdk-initial-failed", init);
+            return failed_json(
+                "aTrust SDK initialization failed",
+                "sdk-initial-failed",
+                init,
+            );
         }
         let code = match self.sdk_mut() {
             Ok(sdk) => unsafe { (sdk.logout)() },
@@ -956,15 +1242,13 @@ impl Supervisor {
 
     fn status_json(&mut self, status: &Status) -> String {
         let ttl = self.pending_sms_time_remaining();
-        if status.connected && self.data_plane_probe_enabled() {
-            match self.check_and_record_data_plane() {
+        if status.connected {
+            match self.refresh_socks_gate() {
                 Ok(()) => {
                     self.health_failures = 0;
-                    self.write_socks_gate_state("open");
                 }
                 Err(err) => {
                     self.health_failures = self.health_failures.saturating_add(1);
-                    self.write_socks_gate_state("closed");
                     eprintln!("data-plane health failed during status refresh: {}", err);
                 }
             }
@@ -1005,7 +1289,9 @@ impl Supervisor {
              \"dataPlane\":{{\"enabled\":{},\"status\":\"{}\",\"healthy\":{},\
              \"lastChecked\":{},\"lastOk\":{},\"failureCount\":{},\"lastError\":\"{}\"}},\
              \"keepAlive\":{{\"enabled\":{},\"intervalSeconds\":{},\"lastRun\":{},\
-             \"lastOk\":{},\"lastError\":\"{}\"}}}}",
+             \"lastOk\":{},\"lastError\":\"{}\"}},\
+             \"socks\":{{\"activeClients\":{},\"maxClients\":{},\
+             \"handshakeTimeoutSeconds\":{},\"ioTimeoutSeconds\":{}}}}}",
             lifecycle_status,
             message,
             status.sdk_code,
@@ -1026,7 +1312,11 @@ impl Supervisor {
             self.cfg.keepalive_interval_seconds,
             self.keepalive_last_run,
             self.keepalive_last_ok,
-            json_escape(&self.keepalive_last_error)
+            json_escape(&self.keepalive_last_error),
+            ACTIVE_SOCKS_CLIENTS.load(Ordering::SeqCst),
+            self.cfg.socks_max_clients,
+            self.cfg.socks_handshake_timeout_seconds,
+            self.cfg.socks_io_timeout_seconds
         )
     }
 
@@ -1052,7 +1342,10 @@ impl Supervisor {
             .stderr(open_log(DEFAULT_CORE_AGENT_LOG))
             .env("FAKE_LOGIN", "sangfor")
             .env("LD_PRELOAD", child_ld_preload())
-            .env("LD_LIBRARY_PATH", format!("{}:{}", self.cfg.vpn_root, self.cfg.vpn_bin));
+            .env(
+                "LD_LIBRARY_PATH",
+                format!("{}:{}", self.cfg.vpn_root, self.cfg.vpn_bin),
+            );
         unsafe {
             cmd.pre_exec(|| {
                 setsid();
@@ -1100,7 +1393,10 @@ impl Supervisor {
             .stderr(open_log("/root/.atrust-lite/xtunnel.log"))
             .env("FAKE_LOGIN", "sangfor")
             .env("LD_PRELOAD", child_ld_preload())
-            .env("LD_LIBRARY_PATH", format!("{}:{}", self.cfg.vpn_root, self.cfg.vpn_bin));
+            .env(
+                "LD_LIBRARY_PATH",
+                format!("{}:{}", self.cfg.vpn_root, self.cfg.vpn_bin),
+            );
         unsafe {
             cmd.pre_exec(|| {
                 setsid();
@@ -1141,7 +1437,6 @@ impl Supervisor {
             .map(|socks| socks.is_running())
             .unwrap_or(false)
         {
-            self.write_socks_gate_state("open");
             return "already-running";
         }
         kill_matching_processes("/opt/atrust-lite/microsocks");
@@ -1150,6 +1445,7 @@ impl Supervisor {
             &self.cfg.socks_bind,
             self.cfg.socks_port,
             self.cfg.socks_max_clients,
+            self.cfg.socks_handshake_timeout_seconds,
             self.cfg.socks_io_timeout_seconds,
         ) {
             Ok(socks) => self.socks = Some(socks),
@@ -1158,8 +1454,29 @@ impl Supervisor {
                 return "failed";
             }
         }
-        self.write_socks_gate_state("open");
         "started"
+    }
+
+    fn refresh_socks_gate(&mut self) -> Result<(), String> {
+        let socks = self.ensure_socks_proxy();
+        if matches!(socks, "disabled" | "failed") {
+            self.write_socks_gate_state("closed");
+            return Err(format!("embedded SOCKS is {}", socks));
+        }
+        if !self.data_plane_probe_enabled() {
+            self.write_socks_gate_state("open");
+            return Ok(());
+        }
+        match self.check_and_record_data_plane() {
+            Ok(()) => {
+                self.write_socks_gate_state("open");
+                Ok(())
+            }
+            Err(err) => {
+                self.write_socks_gate_state("closed");
+                Err(err)
+            }
+        }
     }
 
     fn reset_socks_proxy(&mut self) -> &'static str {
@@ -1180,6 +1497,12 @@ impl Supervisor {
 
     fn write_socks_gate_state(&self, state: &str) {
         if self.cfg.socks_gate_state_file.is_empty() {
+            return;
+        }
+        if fs::read_to_string(&self.cfg.socks_gate_state_file)
+            .map(|current| current.trim().eq_ignore_ascii_case(state))
+            .unwrap_or(false)
+        {
             return;
         }
         if let Some(parent) = Path::new(&self.cfg.socks_gate_state_file).parent() {
@@ -1247,17 +1570,21 @@ impl Supervisor {
         if self.cfg.watchdog_interval_seconds == 0 {
             return;
         }
-        if self.last_watchdog.elapsed() < Duration::from_secs(self.cfg.watchdog_interval_seconds.max(5)) {
+        if self.last_watchdog.elapsed()
+            < Duration::from_secs(self.cfg.watchdog_interval_seconds.max(5))
+        {
             return;
         }
         self.last_watchdog = Instant::now();
         let status = self.sdk_status();
         if status.connected {
-            let _ = self.ensure_socks_proxy();
-            match self.check_and_record_data_plane() {
+            match self.refresh_socks_gate() {
                 Ok(()) => {
                     if self.health_failures > 0 {
-                        eprintln!("data-plane health recovered after {} failed check(s)", self.health_failures);
+                        eprintln!(
+                            "data-plane health recovered after {} failed check(s)",
+                            self.health_failures
+                        );
                     }
                     self.health_failures = 0;
                     self.write_socks_gate_state("open");
@@ -1267,6 +1594,7 @@ impl Supervisor {
                 }
                 Err(err) => {
                     self.health_failures = self.health_failures.saturating_add(1);
+                    self.write_socks_gate_state("closed");
                     eprintln!(
                         "data-plane health failed ({}/{}): {}",
                         self.health_failures, self.cfg.health_failure_threshold, err
@@ -1295,7 +1623,8 @@ impl Supervisor {
     }
 
     fn check_data_plane(&self) -> Result<(), String> {
-        if self.cfg.health_dns_probe_host.is_empty() && self.cfg.health_socks_probe_host.is_empty() {
+        if self.cfg.health_dns_probe_host.is_empty() && self.cfg.health_socks_probe_host.is_empty()
+        {
             return Ok(());
         }
         if !self.tunnel_device_ready() {
@@ -1349,62 +1678,32 @@ impl Supervisor {
     }
 
     fn run_keepalive_request(&self, url: &str) -> Result<(), String> {
-        if !Path::new(&self.cfg.keepalive_curl_bin).exists() {
-            return Err(format!("curl binary missing: {}", self.cfg.keepalive_curl_bin));
+        let target = parse_keepalive_target(url)?;
+        let mut stream = self.open_socks_tunnel_with_timeout(
+            &target.host,
+            target.port,
+            self.cfg.keepalive_timeout_seconds,
+        )?;
+        let request = target.request();
+        if target.tls {
+            return OpenSslApi::load()?.send_request(&stream, &target.host, request.as_bytes());
         }
-        let proxy = format!("{}:{}", self.cfg.health_socks_proxy_host, self.cfg.socks_port);
-        let timeout = self.cfg.keepalive_timeout_seconds.max(1).to_string();
-        let method = self.cfg.keepalive_method.trim().to_ascii_uppercase();
-        let mut cmd = Command::new(&self.cfg.keepalive_curl_bin);
-        cmd.arg("--silent")
-            .arg("--show-error")
-            .arg("--output")
-            .arg("/dev/null")
-            .arg("--write-out")
-            .arg("%{http_code}")
-            .arg("--connect-timeout")
-            .arg(&timeout)
-            .arg("--max-time")
-            .arg(&timeout)
-            .arg("--socks5-hostname")
-            .arg(&proxy)
-            .arg("--insecure")
-            .stdin(Stdio::null());
-        if method == "HEAD" {
-            cmd.arg("--head");
-        } else {
-            cmd.arg("--request").arg(method.as_str());
-            if method == "GET" {
-                cmd.arg("--range").arg("0-0");
-            }
-        }
-        let output = cmd
-            .arg(url)
-            .output()
-            .map_err(|err| format!("curl keepalive failed to start: {}", err))?;
-        if output.status.success() {
-            return Ok(());
-        }
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let http_code = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        Err(format!(
-            "curl exited with {}{}{}",
-            output.status,
-            if http_code.is_empty() {
-                String::new()
-            } else {
-                format!(", http {}", http_code)
-            },
-            if stderr.is_empty() {
-                String::new()
-            } else {
-                format!(": {}", stderr)
-            }
-        ))
+
+        stream
+            .write_all(request.as_bytes())
+            .map_err(|err| format!("HTTP keepalive request write failed: {}", err))?;
+        let mut response = [0u8; 4096];
+        let count = stream
+            .read(&mut response)
+            .map_err(|err| format!("HTTP keepalive response read failed: {}", err))?;
+        validate_http_response(&response[..count])
     }
 
     fn recover_data_plane(&mut self, reason: &str) {
-        eprintln!("data-plane health exceeded threshold; resetting xtunnel and socks: {}", reason);
+        eprintln!(
+            "data-plane health exceeded threshold; resetting xtunnel and socks: {}",
+            reason
+        );
         self.write_socks_gate_state("closed");
         self.reset_socks_proxy();
         self.stop_xtunnel();
@@ -1412,38 +1711,43 @@ impl Supervisor {
         let xtunnel = self.ensure_xtunnel_started();
         let status = self.wait_for_connected();
         if status.connected {
+            let socks = self.ensure_socks_proxy();
+            self.write_socks_gate_state("closed");
             match self.check_and_record_data_plane() {
                 Ok(()) => {
                     self.health_failures = 0;
-                    let _ = self.ensure_socks_proxy();
                     self.write_socks_gate_state("open");
-                    eprintln!("data-plane health recovered after xtunnel reset ({})", xtunnel);
+                    eprintln!(
+                        "data-plane health recovered after xtunnel reset ({}, socks {})",
+                        xtunnel, socks
+                    );
                 }
                 Err(err) => {
+                    self.health_failures = 0;
                     self.write_socks_gate_state("closed");
                     eprintln!(
-                        "data-plane health is still unhealthy after xtunnel reset ({}): {}",
-                        xtunnel, err
+                        "data-plane health is still unhealthy after xtunnel reset ({}, socks {}); preserving SDK session: {}",
+                        xtunnel, socks, err
                     );
-                    self.hard_reset_runtime(&format!(
-                        "soft recovery failed after xtunnel reset ({}): {}",
-                        xtunnel, err
-                    ));
                 }
             }
         } else {
+            self.health_failures = 0;
             self.write_socks_gate_state("closed");
-            eprintln!("data-plane health is still unhealthy after xtunnel reset ({})", xtunnel);
-            self.hard_reset_runtime(&format!(
-                "soft recovery did not restore SDK connection after xtunnel reset ({})",
+            self.stop_xtunnel();
+            eprintln!(
+                "SDK is disconnected after xtunnel reset ({}); leaving session cleanup to the disconnected-state watchdog",
                 xtunnel
-            ));
+            );
         }
     }
 
     fn probe_atrust_dns(&self, host: &str) -> Result<(), String> {
         if !Path::new(&self.cfg.health_dns_query_bin).exists() {
-            return Err(format!("DNS probe binary missing: {}", self.cfg.health_dns_query_bin));
+            return Err(format!(
+                "DNS probe binary missing: {}",
+                self.cfg.health_dns_query_bin
+            ));
         }
         let upstream_port = self.cfg.health_dns_upstream_port.to_string();
         let timeout = self.cfg.health_probe_timeout_seconds.max(1).to_string();
@@ -1457,7 +1761,10 @@ impl Supervisor {
             .output()
             .map_err(|err| format!("DNS probe failed to start: {}", err))?;
         if !output.status.success() {
-            return Err(format!("DNS probe for {} exited with {}", host, output.status));
+            return Err(format!(
+                "DNS probe for {} exited with {}",
+                host, output.status
+            ));
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
         if !contains_ipv4_literal(&stdout) {
@@ -1467,8 +1774,30 @@ impl Supervisor {
     }
 
     fn probe_socks_connect(&self, host: &str, port: u16) -> Result<(), String> {
-        let proxy = format!("{}:{}", self.cfg.health_socks_proxy_host, self.cfg.socks_port);
-        let timeout = Duration::from_secs(self.cfg.health_probe_timeout_seconds.max(1));
+        self.probe_socks_connect_with_timeout(host, port, self.cfg.health_probe_timeout_seconds)
+    }
+
+    fn probe_socks_connect_with_timeout(
+        &self,
+        host: &str,
+        port: u16,
+        timeout_seconds: u64,
+    ) -> Result<(), String> {
+        self.open_socks_tunnel_with_timeout(host, port, timeout_seconds)
+            .map(|_| ())
+    }
+
+    fn open_socks_tunnel_with_timeout(
+        &self,
+        host: &str,
+        port: u16,
+        timeout_seconds: u64,
+    ) -> Result<TcpStream, String> {
+        let proxy = format!(
+            "{}:{}",
+            self.cfg.health_socks_proxy_host, self.cfg.socks_port
+        );
+        let timeout = Duration::from_secs(timeout_seconds.max(1));
         let mut last_err = None;
         for addr in proxy
             .to_socket_addrs()
@@ -1504,9 +1833,12 @@ impl Supervisor {
                         .read_exact(&mut reply)
                         .map_err(|err| format!("SOCKS probe reply read failed: {}", err))?;
                     if reply[0] == 0x05 && reply[1] == 0x00 {
-                        return Ok(());
+                        return Ok(stream);
                     }
-                    return Err(format!("SOCKS probe connect to {}:{} returned code {}", host, port, reply[1]));
+                    return Err(format!(
+                        "SOCKS probe connect to {}:{} returned code {}",
+                        host, port, reply[1]
+                    ));
                 }
                 Err(err) => last_err = Some(err),
             }
@@ -1686,7 +2018,10 @@ fn configure_runtime_from_env() {
     let _ = fs::create_dir_all(&state_dir);
     let _ = fs::create_dir_all("/run");
     let state_env = format!("{}/helper.env", state_dir);
-    env::set_var("ATRUST_HELPER_ENV_FILE", env_value("ATRUST_HELPER_ENV_FILE", &state_env));
+    env::set_var(
+        "ATRUST_HELPER_ENV_FILE",
+        env_value("ATRUST_HELPER_ENV_FILE", &state_env),
+    );
     env::set_var(
         "ATRUST_CONNECTED_SIGNAL_FILE",
         env_value(
@@ -1748,8 +2083,26 @@ fn configure_vpn_iptables_for_tun(vpn_tun: &str) {
     command_ok("iptables", &["-t", "nat", "-N", "SANGFOR_OUTPUT"]);
     ensure_command_rule(
         "iptables",
-        &["-t", "nat", "-C", "POSTROUTING", "-o", vpn_tun, "-j", "MASQUERADE"],
-        &["-t", "nat", "-A", "POSTROUTING", "-o", vpn_tun, "-j", "MASQUERADE"],
+        &[
+            "-t",
+            "nat",
+            "-C",
+            "POSTROUTING",
+            "-o",
+            vpn_tun,
+            "-j",
+            "MASQUERADE",
+        ],
+        &[
+            "-t",
+            "nat",
+            "-A",
+            "POSTROUTING",
+            "-o",
+            vpn_tun,
+            "-j",
+            "MASQUERADE",
+        ],
     );
     ensure_command_rule(
         "iptables",
@@ -1758,8 +2111,26 @@ fn configure_vpn_iptables_for_tun(vpn_tun: &str) {
     );
     ensure_command_rule(
         "iptables",
-        &["-C", "INPUT", "-m", "state", "--state", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
-        &["-A", "INPUT", "-m", "state", "--state", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
+        &[
+            "-C",
+            "INPUT",
+            "-m",
+            "state",
+            "--state",
+            "ESTABLISHED,RELATED",
+            "-j",
+            "ACCEPT",
+        ],
+        &[
+            "-A",
+            "INPUT",
+            "-m",
+            "state",
+            "--state",
+            "ESTABLISHED,RELATED",
+            "-j",
+            "ACCEPT",
+        ],
     );
     ensure_command_rule(
         "iptables",
@@ -1783,8 +2154,14 @@ fn configure_policy_route_for_tun(vpn_tun: &str) {
     if !ip_rule_exists(&format!("iif {} lookup 2", vpn_tun)) {
         command_ok("ip", &["rule", "add", "iif", vpn_tun, "table", "2"]);
     }
-    command_ok("ip", &["rule", "del", "iif", "lo", "sport", "4440", "table", "2"]);
-    command_ok("ip", &["rule", "add", "iif", "lo", "sport", "4440", "table", "2"]);
+    command_ok(
+        "ip",
+        &["rule", "del", "iif", "lo", "sport", "4440", "table", "2"],
+    );
+    command_ok(
+        "ip",
+        &["rule", "add", "iif", "lo", "sport", "4440", "table", "2"],
+    );
 }
 
 fn ip_rule_exists(needle: &str) -> bool {
@@ -1849,7 +2226,11 @@ fn failed_json(message: &str, error: &str, sdk_code: i32) -> String {
 }
 
 fn json_bool(value: bool) -> &'static str {
-    if value { "true" } else { "false" }
+    if value {
+        "true"
+    } else {
+        "false"
+    }
 }
 
 fn contains_ipv4_literal(value: &str) -> bool {
@@ -1872,7 +2253,7 @@ fn load_symbol<T: Copy>(handle: *mut c_void, name: &str) -> Result<T, String> {
     let c_name = CString::new(name).map_err(|_| format!("invalid symbol name {}", name))?;
     let symbol = unsafe { dlsym(handle, c_name.as_ptr()) };
     if symbol.is_null() {
-        return Err(format!("missing sdk symbol {}: {}", name, dl_error()));
+        return Err(format!("missing dynamic symbol {}: {}", name, dl_error()));
     }
     Ok(unsafe { mem::transmute_copy(&symbol) })
 }
@@ -1981,24 +2362,40 @@ fn socks_accept_loop(
     listener: TcpListener,
     running: Arc<AtomicBool>,
     max_clients: usize,
+    handshake_timeout_seconds: u64,
     io_timeout_seconds: u64,
 ) {
+    let mut last_capacity_log = None;
+    let mut rejected_since_log = 0usize;
     while running.load(Ordering::SeqCst) {
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok((stream, peer)) => {
                 if !running.load(Ordering::SeqCst) {
                     break;
                 }
                 let active = ACTIVE_SOCKS_CLIENTS.fetch_add(1, Ordering::SeqCst);
-                if max_clients > 0 && active >= max_clients {
+                if !socks_client_allowed(active, max_clients, peer.ip().is_loopback()) {
                     ACTIVE_SOCKS_CLIENTS.fetch_sub(1, Ordering::SeqCst);
-                    eprintln!("socks client rejected: max clients {} reached", max_clients);
+                    rejected_since_log = rejected_since_log.saturating_add(1);
+                    let should_log = last_capacity_log
+                        .map(|last: Instant| last.elapsed() >= Duration::from_secs(5))
+                        .unwrap_or(true);
+                    if should_log {
+                        eprintln!(
+                            "socks client rejected: max clients {} reached ({} rejected since previous log)",
+                            max_clients, rejected_since_log
+                        );
+                        last_capacity_log = Some(Instant::now());
+                        rejected_since_log = 0;
+                    }
                     let _ = stream.shutdown(Shutdown::Both);
                     continue;
                 }
                 thread::spawn(move || {
                     let _active = ActiveSocksClient;
-                    if let Err(err) = handle_socks_client(stream, io_timeout_seconds) {
+                    if let Err(err) =
+                        handle_socks_client(stream, handshake_timeout_seconds, io_timeout_seconds)
+                    {
                         eprintln!("socks client failed: {}", err);
                     }
                 });
@@ -2014,15 +2411,27 @@ fn socks_accept_loop(
     }
 }
 
-fn handle_socks_client(mut client: TcpStream, io_timeout_seconds: u64) -> io::Result<()> {
+fn socks_client_allowed(active: usize, max_clients: usize, loopback: bool) -> bool {
+    max_clients == 0 || active < max_clients || loopback
+}
+
+fn handle_socks_client(
+    mut client: TcpStream,
+    handshake_timeout_seconds: u64,
+    io_timeout_seconds: u64,
+) -> io::Result<()> {
+    let handshake_timeout = Duration::from_secs(handshake_timeout_seconds.max(1));
     let io_timeout = Duration::from_secs(io_timeout_seconds.max(5));
-    let _ = client.set_read_timeout(Some(io_timeout));
-    let _ = client.set_write_timeout(Some(io_timeout));
+    let _ = client.set_read_timeout(Some(handshake_timeout));
+    let _ = client.set_write_timeout(Some(handshake_timeout));
 
     let mut hello = [0u8; 2];
     client.read_exact(&mut hello)?;
     if hello[0] != 0x05 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported SOCKS version"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported SOCKS version",
+        ));
     }
     let mut methods = vec![0u8; hello[1] as usize];
     client.read_exact(&mut methods)?;
@@ -2035,7 +2444,10 @@ fn handle_socks_client(mut client: TcpStream, io_timeout_seconds: u64) -> io::Re
     let mut header = [0u8; 4];
     client.read_exact(&mut header)?;
     if header[0] != 0x05 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid request version"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid request version",
+        ));
     }
     if header[1] != 0x01 {
         write_socks_reply(&mut client, 0x07)?;
@@ -2104,7 +2516,8 @@ fn connect_target(host: &str, port: u16) -> io::Result<TcpStream> {
             Err(err) => last_err = Some(err),
         }
     }
-    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "target has no address")))
+    Err(last_err
+        .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "target has no address")))
 }
 
 fn write_socks_reply(stream: &mut TcpStream, code: u8) -> io::Result<()> {
@@ -2133,8 +2546,149 @@ fn relay_tcp(mut client: TcpStream, mut remote: TcpStream, io_timeout: Duration)
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct KeepaliveTarget {
+    tls: bool,
+    host: String,
+    port: u16,
+    host_header: String,
+    path: String,
+}
+
+impl KeepaliveTarget {
+    fn request(&self) -> String {
+        format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: atrust-lite-supervisor/1\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+            self.path, self.host_header
+        )
+    }
+}
+
+fn parse_keepalive_target(value: &str) -> Result<KeepaliveTarget, String> {
+    let value = value.trim();
+    if value
+        .chars()
+        .any(|ch| ch.is_ascii_control() || ch.is_ascii_whitespace())
+    {
+        return Err(
+            "keepalive target must not contain whitespace or control characters".to_string(),
+        );
+    }
+    let (remainder, default_port, tls) = if let Some(remainder) = value.strip_prefix("https://") {
+        (remainder, 443, true)
+    } else if let Some(remainder) = value.strip_prefix("http://") {
+        (remainder, 80, false)
+    } else {
+        return Err("keepalive target must use http:// or https://".to_string());
+    };
+
+    let authority_end = remainder
+        .find(|ch| matches!(ch, '/' | '?' | '#'))
+        .unwrap_or(remainder.len());
+    let authority = &remainder[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return Err("keepalive target has an invalid authority".to_string());
+    }
+
+    let (host, port, bracketed_host) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let end = bracketed
+            .find(']')
+            .ok_or_else(|| "keepalive IPv6 target is missing ]".to_string())?;
+        let host = &bracketed[..end];
+        let suffix = &bracketed[end + 1..];
+        let port = if suffix.is_empty() {
+            default_port
+        } else if let Some(raw_port) = suffix.strip_prefix(':') {
+            parse_keepalive_port(raw_port)?
+        } else {
+            return Err("keepalive IPv6 target has an invalid port".to_string());
+        };
+        (host, port, true)
+    } else {
+        if authority.matches(':').count() > 1 {
+            return Err("keepalive IPv6 targets must use brackets".to_string());
+        }
+        match authority.rsplit_once(':') {
+            Some((host, raw_port)) => (host, parse_keepalive_port(raw_port)?, false),
+            None => (authority, default_port, false),
+        }
+    };
+
+    if host.is_empty() {
+        return Err("keepalive target host is empty".to_string());
+    }
+    let suffix = &remainder[authority_end..];
+    let request_target = suffix
+        .split_once('#')
+        .map(|(path, _)| path)
+        .unwrap_or(suffix);
+    let path = if request_target.is_empty() {
+        "/".to_string()
+    } else if request_target.starts_with('?') {
+        format!("/{}", request_target)
+    } else if request_target.starts_with('/') {
+        request_target.to_string()
+    } else {
+        return Err("keepalive target has an invalid request path".to_string());
+    };
+    let mut host_header = if bracketed_host {
+        format!("[{}]", host)
+    } else {
+        host.to_string()
+    };
+    if port != default_port {
+        host_header.push(':');
+        host_header.push_str(&port.to_string());
+    }
+    Ok(KeepaliveTarget {
+        tls,
+        host: host.to_string(),
+        port,
+        host_header,
+        path,
+    })
+}
+
+fn parse_keepalive_port(value: &str) -> Result<u16, String> {
+    let port = value
+        .parse::<u16>()
+        .map_err(|_| format!("invalid keepalive target port: {}", value))?;
+    if port == 0 {
+        return Err("keepalive target port must be greater than zero".to_string());
+    }
+    Ok(port)
+}
+
+fn validate_http_response(response: &[u8]) -> Result<(), String> {
+    if response.is_empty() {
+        return Err("keepalive endpoint returned an empty response".to_string());
+    }
+    let line_end = response
+        .windows(2)
+        .position(|window| window == b"\r\n")
+        .or_else(|| response.iter().position(|byte| *byte == b'\n'))
+        .unwrap_or(response.len());
+    let status_line = std::str::from_utf8(&response[..line_end])
+        .map_err(|_| "keepalive endpoint returned a non-UTF-8 status line".to_string())?;
+    let mut fields = status_line.split_whitespace();
+    let version = fields.next().unwrap_or_default();
+    let code = fields
+        .next()
+        .ok_or_else(|| format!("invalid HTTP status line: {}", status_line))?
+        .parse::<u16>()
+        .map_err(|_| format!("invalid HTTP status line: {}", status_line))?;
+    if !version.starts_with("HTTP/") || !(100..600).contains(&code) {
+        return Err(format!("invalid HTTP status line: {}", status_line));
+    }
+    Ok(())
+}
+
 fn child_ld_preload() -> String {
-    if env::var("FAKE_HWADDR").ok().filter(|v| !v.is_empty()).is_some() {
+    if env::var("FAKE_HWADDR")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .is_some()
+    {
         "/usr/local/lib/fake-hwaddr.so /usr/local/lib/fake-getlogin.so".to_string()
     } else {
         "/usr/local/lib/fake-getlogin.so".to_string()
@@ -2143,9 +2697,10 @@ fn child_ld_preload() -> String {
 
 fn env_flag_enabled(name: &str, fallback: bool) -> bool {
     match env::var(name) {
-        Ok(value) if !value.is_empty() => {
-            !matches!(value.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
-        }
+        Ok(value) if !value.is_empty() => !matches!(
+            value.to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
         _ => fallback,
     }
 }
@@ -2305,5 +2860,68 @@ fn reap_children() {
         if pid <= 0 {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_keepalive_target, socks_client_allowed, validate_http_response};
+
+    #[test]
+    fn socks_capacity_accepts_normal_clients_below_limit() {
+        assert!(socks_client_allowed(127, 128, false));
+        assert!(!socks_client_allowed(128, 128, false));
+    }
+
+    #[test]
+    fn socks_capacity_reserves_loopback_probe_access() {
+        assert!(socks_client_allowed(128, 128, true));
+        assert!(socks_client_allowed(512, 128, true));
+    }
+
+    #[test]
+    fn zero_socks_capacity_limit_is_unbounded() {
+        assert!(socks_client_allowed(usize::MAX, 0, false));
+    }
+
+    #[test]
+    fn keepalive_urls_map_to_http_requests() {
+        let https = parse_keepalive_target("https://internal.example/path").unwrap();
+        assert!(https.tls);
+        assert_eq!(https.host, "internal.example");
+        assert_eq!(https.port, 443);
+        assert_eq!(https.path, "/path");
+        assert!(https.request().starts_with("GET /path HTTP/1.1\r\n"));
+
+        let http =
+            parse_keepalive_target("http://internal.example:8080/health?full=1#local").unwrap();
+        assert!(!http.tls);
+        assert_eq!(http.port, 8080);
+        assert_eq!(http.host_header, "internal.example:8080");
+        assert_eq!(http.path, "/health?full=1");
+    }
+
+    #[test]
+    fn keepalive_urls_support_bracketed_ipv6() {
+        let target = parse_keepalive_target("https://[2001:db8::1]:8443/").unwrap();
+        assert_eq!(target.host, "2001:db8::1");
+        assert_eq!(target.port, 8443);
+        assert_eq!(target.host_header, "[2001:db8::1]:8443");
+    }
+
+    #[test]
+    fn keepalive_targets_reject_unsafe_or_ambiguous_authorities() {
+        assert!(parse_keepalive_target("ftp://internal.example/").is_err());
+        assert!(parse_keepalive_target("https://user@internal.example/").is_err());
+        assert!(parse_keepalive_target("https://2001:db8::1/").is_err());
+        assert!(parse_keepalive_target("https://internal.example:0/").is_err());
+        assert!(parse_keepalive_target("https://internal.example/a b").is_err());
+    }
+
+    #[test]
+    fn keepalive_requires_a_real_http_response() {
+        assert!(validate_http_response(b"HTTP/1.1 302 Found\r\nLocation: /login\r\n\r\n").is_ok());
+        assert!(validate_http_response(b"").is_err());
+        assert!(validate_http_response(b"not-http\r\n").is_err());
     }
 }

@@ -282,16 +282,37 @@ if [[ -d "${HOST_ROOT}" ]]; then
   else
     warn "runtime root exists but libc.so.6 was not found"
   fi
-  if [[ -x "${HOST_ROOT}/usr/bin/curl" ]]; then
-    if chroot "${HOST_ROOT}" /usr/bin/curl --version >/dev/null 2>&1; then
-      ok "chroot curl starts"
-    elif [[ "${EUID}" -ne 0 ]]; then
-      warn "cannot verify chroot curl without root"
-    else
-      fail "chroot curl failed to start"
+  runtime_loader=""
+  for loader in \
+    /lib64/ld-linux-x86-64.so.2 \
+    /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2; do
+    if [[ -x "${HOST_ROOT}${loader}" ]]; then
+      runtime_loader="${loader}"
+      break
     fi
+  done
+  if [[ -z "${runtime_loader}" ]]; then
+    warn "runtime dynamic loader was not found"
+  elif [[ "${EUID}" -ne 0 ]]; then
+    warn "cannot verify runtime ELF dependencies without root"
   else
-    warn "chroot curl is missing; keepalive needs /usr/bin/curl inside the runtime root"
+    for runtime_elf in \
+      /opt/atrust-lite/atrust-lite-supervisor \
+      /usr/share/sangfor/aTrust/resources/bin/aTrustAgent \
+      /usr/share/sangfor/aTrust/resources/bin/aTrustXtunnel-64 \
+      /usr/share/sangfor/aTrust/resources/bin/libaTrustSDK.so \
+      /usr/share/sangfor/aTrust/resources/bin/plugins/aTrustCore/libaTrustCore.so; do
+      [[ -f "${HOST_ROOT}${runtime_elf}" ]] || continue
+      loader_output="$(chroot "${HOST_ROOT}" "${runtime_loader}" --list "${runtime_elf}" 2>&1 || true)"
+      loader_error="$(printf '%s\n' "${loader_output}" | grep -E 'not found|required by' | head -n 1 || true)"
+      if [[ -n "${loader_error}" ]]; then
+        fail "runtime dependency check failed for ${runtime_elf}: ${loader_error}"
+      fi
+      ok "runtime dependencies resolve: ${runtime_elf}"
+    done
+  fi
+  if [[ -x "${HOST_ROOT}/usr/bin/curl" ]]; then
+    warn "legacy runtime curl is present; Rust keepalive no longer requires it"
   fi
 else
   warn "host root does not exist yet: ${HOST_ROOT}"

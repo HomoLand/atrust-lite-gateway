@@ -152,17 +152,11 @@ if [[ -n "${SUPERVISOR_BIN}" ]]; then
   install -m 0755 "${SUPERVISOR_BIN}" "${ROOT_DIR}/opt/atrust-lite/atrust-lite-supervisor"
 else
   need_cmd rustc
-  rustc --edition=2021 -C opt-level=z -C strip=symbols \
-    -o "${ROOT_DIR}/opt/atrust-lite/atrust-lite-supervisor" \
-    "${REPO_ROOT}/scripts/atrust-lite-supervisor.rs"
+  bash "${REPO_ROOT}/scripts/build-atrust-lite-supervisor.sh" \
+    --runtime-root "${ROOT_DIR}" \
+    --output "${ROOT_DIR}/opt/atrust-lite/atrust-lite-supervisor"
 fi
 copy_elf_deps_to_root "${ROOT_DIR}/opt/atrust-lite/atrust-lite-supervisor"
-curl_bin="$(command -v curl)"
-install -d -m 0755 "${ROOT_DIR}$(dirname "${curl_bin}")"
-cp -a "${curl_bin}" "${ROOT_DIR}${curl_bin}"
-install -d -m 0755 "${ROOT_DIR}/usr/bin"
-install -m 0755 "${curl_bin}" "${ROOT_DIR}/usr/bin/curl"
-copy_elf_deps_to_root "${curl_bin}"
 
 cp "${REPO_ROOT}/scripts/Dockerfile.${FLAVOR}" "${BUILD_DIR}/Dockerfile"
 docker build --pull=false -t "${TAG}" -f "${BUILD_DIR}/Dockerfile" "${BUILD_DIR}"
@@ -178,7 +172,6 @@ if [[ "${VERIFY}" == "1" ]]; then
       test -d /usr/share/sangfor/aTrust/resources/bin/plugins/aTrustCore
       test ! -e /usr/bin/python3
       test ! -e /usr/bin/busybox
-      /usr/bin/curl --version >/dev/null
       test ! -e /usr/local/share/novnc
       test ! -e /usr/share/sangfor/aTrust/resources/app
       test ! -e /usr/share/sangfor/aTrust/resources/shell
@@ -196,7 +189,6 @@ if [[ "${VERIFY}" == "1" ]]; then
       test ! -e /usr/local/share/novnc
       test ! -e /usr/share/sangfor/aTrust/resources/app
       test ! -e /usr/share/sangfor/aTrust/resources/shell
-      curl --version >/dev/null
       ldd /opt/atrust-lite/atrust-lite-supervisor >/tmp/atrust-lite-ldd
       ldd /usr/share/sangfor/aTrust/resources/bin/aTrustAgent >>/tmp/atrust-lite-ldd
       ldd /usr/share/sangfor/aTrust/resources/bin/aTrustXtunnel-64 >>/tmp/atrust-lite-ldd

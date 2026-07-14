@@ -123,6 +123,7 @@ install_runtime_deps() {
     libgl1 \
     libharfbuzz0b \
     libproxy1v5 \
+    psmisc \
     libx11-6 \
     libxtst6
 }
@@ -176,22 +177,18 @@ else
   if ! command -v rustc >/dev/null 2>&1; then
     fail "rustc is required. Install the latest Rust toolchain with rustup, or pass --supervisor-bin."
   fi
-  rustc --edition=2021 -C opt-level=z -C strip=symbols \
-    -o "${HOST_ROOT}/opt/atrust-lite/atrust-lite-supervisor" \
-    "${REPO_ROOT}/scripts/atrust-lite-supervisor.rs"
+  if ! command -v cc >/dev/null 2>&1; then
+    fail "a C linker is required for source builds. Install the distro build toolchain, or pass --supervisor-bin."
+  fi
+  bash "${REPO_ROOT}/scripts/build-atrust-lite-supervisor.sh" \
+    --runtime-root "${HOST_ROOT}" \
+    --output "${HOST_ROOT}/opt/atrust-lite/atrust-lite-supervisor"
 fi
 copy_elf_deps_to_root "${HOST_ROOT}/opt/atrust-lite/atrust-lite-supervisor"
-if command -v curl >/dev/null 2>&1; then
-  curl_bin="$(command -v curl)"
-  install -d -m 0755 "${HOST_ROOT}$(dirname "${curl_bin}")"
-  cp -a "${curl_bin}" "${HOST_ROOT}${curl_bin}"
-  install -d -m 0755 "${HOST_ROOT}/usr/bin"
-  install -m 0755 "${curl_bin}" "${HOST_ROOT}/usr/bin/curl"
-  copy_elf_deps_to_root "${curl_bin}"
-fi
 
 install -m 0755 "${REPO_ROOT}/scripts/atrust-lite-host-run.sh" /usr/local/sbin/atrust-lite-host-run
 install -m 0755 "${REPO_ROOT}/scripts/atrust-socks-gate-sync.sh" /usr/local/sbin/atrust-socks-gate-sync
+install -m 0755 "${REPO_ROOT}/scripts/atrust-lite-log-prune.sh" /usr/local/sbin/atrust-lite-log-prune
 
 install -d -m 0755 /etc/atrust-vpn
 if [[ ! -f "${RUNTIME_ENV_FILE}" ]]; then
@@ -207,7 +204,8 @@ if [[ ! -f "${RUNTIME_ENV_FILE}" ]]; then
 # ATRUST_HEALTH_SOCKS_PROBE_HOST=internal.example.com
 # ATRUST_KEEPALIVE_URLS=https://internal.example.com/
 # ATRUST_KEEPALIVE_INTERVAL_SECONDS=60
-# ATRUST_SOCKS_MAX_CLIENTS=128
+# ATRUST_SOCKS_MAX_CLIENTS=256
+# ATRUST_SOCKS_HANDSHAKE_TIMEOUT_SECONDS=10
 # ATRUST_SOCKS_IO_TIMEOUT_SECONDS=120
 EOF
   chmod 0644 "${RUNTIME_ENV_FILE}"
@@ -279,6 +277,41 @@ Unit=atrust-socks-gate-sync.service
 WantedBy=multi-user.target
 EOF
 
+cat >/etc/systemd/system/atrust-lite-log-prune.service <<EOF
+[Unit]
+Description=Prune aTrust Lite runtime logs
+
+[Service]
+Type=oneshot
+EnvironmentFile=-${RUNTIME_ENV_FILE}
+ExecStart=/usr/local/sbin/atrust-lite-log-prune
+EOF
+
+cat >/etc/systemd/system/atrust-lite-log-prune.timer <<'EOF'
+[Unit]
+Description=Prune aTrust Lite runtime logs hourly
+
+[Timer]
+OnBootSec=10m
+OnUnitActiveSec=1h
+RandomizedDelaySec=5m
+Persistent=true
+Unit=atrust-lite-log-prune.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+install -d -m 0755 /etc/systemd/journald.conf.d
+cat >/etc/systemd/journald.conf.d/atrust-lite-retention.conf <<'EOF'
+[Journal]
+SystemMaxUse=64M
+RuntimeMaxUse=16M
+SystemKeepFree=1G
+MaxRetentionSec=7day
+MaxFileSec=1day
+EOF
+
 systemctl daemon-reload
 systemctl disable --now atrust-vpn.service >/dev/null 2>&1 || true
 if [[ -e /etc/systemd/system/atrust-vpn.service && ! -L /etc/systemd/system/atrust-vpn.service ]]; then
@@ -290,9 +323,11 @@ systemctl daemon-reload
 systemctl reset-failed atrust-vpn.service >/dev/null 2>&1 || true
 systemctl disable --now docker.socket >/dev/null 2>&1 || true
 systemctl stop docker.service containerd.service >/dev/null 2>&1 || true
-systemctl enable atrust-lite-host.service atrust-socks-gate-sync.path >/dev/null
+systemctl enable atrust-lite-host.service atrust-socks-gate-sync.path atrust-lite-log-prune.timer >/dev/null
 
 if [[ "${START_UNITS}" == "1" ]]; then
+  systemctl restart systemd-journald.service
+  systemctl restart atrust-lite-log-prune.timer
   systemctl restart atrust-socks-gate-sync.path
   systemctl restart atrust-lite-host.service
   systemctl start atrust-socks-gate-sync.service

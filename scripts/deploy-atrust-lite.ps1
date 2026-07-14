@@ -2,6 +2,7 @@ param(
   [string]$HostName = "",
   [string]$User = "",
   [string]$IdentityFile = "",
+  [string]$SupervisorBin = "",
   [ValidateSet("Host", "Docker")]
   [string]$Mode = "Host",
   [switch]$Recreate
@@ -45,32 +46,54 @@ if (-not [string]::IsNullOrWhiteSpace($IdentityFile)) {
 
 $files = @(
   "atrust-lite-supervisor.rs",
+  "build-atrust-lite-supervisor.sh",
   "atrust-lite-host-run.sh",
   "atrust-vpn-run.sh",
-  "atrust-socks-gate-sync.sh"
+  "atrust-socks-gate-sync.sh",
+  "atrust-lite-log-prune.sh"
 ) | ForEach-Object { Join-Path $scriptDir $_ }
 
 & scp @sshOptions @files "${remote}:/tmp/"
+if ($LASTEXITCODE -ne 0) {
+  throw "failed to upload aTrust Lite runtime files to $remote"
+}
+
+$buildSupervisorCommand = 'bash -lc ''set -e; installed_rust=0; cleanup_rust() { if [ "$installed_rust" = 1 ] && [ -x "$HOME/.cargo/bin/rustup" ]; then "$HOME/.cargo/bin/rustup" self uninstall -y >/dev/null; fi; }; trap cleanup_rust EXIT; command -v cc >/dev/null 2>&1 || { echo "a C linker is required for source builds; install the distro build toolchain or pass -SupervisorBin" >&2; exit 1; }; if ! command -v rustc >/dev/null 2>&1; then if [ -x "$HOME/.cargo/bin/rustc" ]; then export PATH="$HOME/.cargo/bin:$PATH"; else curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path >/dev/null; . "$HOME/.cargo/env"; installed_rust=1; fi; fi; rustc --version; build_args=(--source /tmp/atrust-lite-supervisor.rs --output /tmp/atrust-lite-supervisor.new); if [ -d /opt/atrust-lite-host-root ]; then build_args+=(--runtime-root /opt/atrust-lite-host-root); fi; bash /tmp/build-atrust-lite-supervisor.sh "${build_args[@]}"'''
+if (-not [string]::IsNullOrWhiteSpace($SupervisorBin)) {
+  $resolvedSupervisor = Resolve-Path -LiteralPath $SupervisorBin
+  & scp @sshOptions $resolvedSupervisor "${remote}:/tmp/atrust-lite-supervisor.prebuilt"
+  if ($LASTEXITCODE -ne 0) {
+    throw "failed to upload prebuilt supervisor to $remote"
+  }
+  $buildSupervisorCommand = "install -m 0755 /tmp/atrust-lite-supervisor.prebuilt /tmp/atrust-lite-supervisor.new"
+}
+
+$installSupervisorCommand = 'sudo -n bash -lc ''set -e; if [ -d /opt/atrust-lite-host-root/opt/atrust-lite ]; then install -m 0755 /tmp/atrust-lite-supervisor.new /opt/atrust-lite-host-root/opt/atrust-lite/atrust-lite-supervisor; fi; install -m 0755 /tmp/atrust-lite-supervisor.new /srv/atrust-vpn/helper/atrust-lite-supervisor'''
+if ($Mode -eq "Host") {
+  $installSupervisorCommand = 'sudo -n bash -lc ''set -e; test -d /opt/atrust-lite-host-root/opt/atrust-lite; install -m 0755 /tmp/atrust-lite-supervisor.new /opt/atrust-lite-host-root/opt/atrust-lite/atrust-lite-supervisor; rm -f /srv/atrust-vpn/helper/atrust-lite-supervisor /srv/atrust-vpn/helper/atrust-lite-supervisor.new'''
+}
 
 $remoteFiles = @(
   "/tmp/atrust-lite-supervisor.rs",
+  "/tmp/build-atrust-lite-supervisor.sh",
   "/tmp/atrust-lite-host-run.sh",
   "/tmp/atrust-vpn-run.sh",
-  "/tmp/atrust-socks-gate-sync.sh"
+  "/tmp/atrust-socks-gate-sync.sh",
+  "/tmp/atrust-lite-log-prune.sh"
 ) -join " "
 
 $commands = @(
   "set -e",
   "perl -pi -e 's/\r$//' $remoteFiles",
-  "bash -n /tmp/atrust-lite-host-run.sh /tmp/atrust-vpn-run.sh /tmp/atrust-socks-gate-sync.sh",
+  "bash -n /tmp/build-atrust-lite-supervisor.sh /tmp/atrust-lite-host-run.sh /tmp/atrust-vpn-run.sh /tmp/atrust-socks-gate-sync.sh /tmp/atrust-lite-log-prune.sh",
   "sudo -n install -d -m 0755 /srv/atrust-vpn/helper",
-  'bash -lc ''set -e; if ! command -v rustc >/dev/null 2>&1; then if [ -x "$HOME/.cargo/bin/rustc" ]; then export PATH="$HOME/.cargo/bin:$PATH"; else curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path >/dev/null; . "$HOME/.cargo/env"; fi; fi; rustc --version; rustc --edition=2021 -C opt-level=z -C strip=symbols -o /tmp/atrust-lite-supervisor.new /tmp/atrust-lite-supervisor.rs''',
-  'sudo -n bash -lc ''set -e; glibc_max() { strings "$1" 2>/dev/null | sed -n "s/^GLIBC_//p" | grep -E "^[0-9]+([.][0-9]+)*$" | sort -V | tail -1; }; if [ -d /opt/atrust-lite-host-root/opt/atrust-lite ]; then bin_req=$(glibc_max /tmp/atrust-lite-supervisor.new); root_max=$(glibc_max /opt/atrust-lite-host-root/usr/lib/x86_64-linux-gnu/libc.so.6); if [ -n "$bin_req" ] && [ -n "$root_max" ] && dpkg --compare-versions "$bin_req" gt "$root_max"; then echo "compiled supervisor requires GLIBC_${bin_req} but host runtime root provides GLIBC_${root_max}; rebuild with a compatible toolchain or pass a compatible binary to install-host-native.sh --supervisor-bin" >&2; exit 1; fi; install -m 0755 /tmp/atrust-lite-supervisor.new /opt/atrust-lite-host-root/opt/atrust-lite/atrust-lite-supervisor; fi; install -m 0755 /tmp/atrust-lite-supervisor.new /srv/atrust-vpn/helper/atrust-lite-supervisor''',
-  'sudo -n bash -lc ''set -e; if [ -d /opt/atrust-lite-host-root ] && command -v curl >/dev/null 2>&1; then root=/opt/atrust-lite-host-root; curl_bin="$(command -v curl)"; copy_dep() { dep="$1"; [ -n "$dep" ] && [ -e "$dep" ] || return 0; case "$(basename "$dep")" in libc.so.*|ld-linux*|libm.so.*|libpthread.so.*|libdl.so.*|librt.so.*|libresolv.so.*|libnss_*.so.*|libutil.so.*) return 0 ;; esac; install -d -m 0755 "$root$(dirname "$dep")"; rm -f "$root$dep"; cp -aL "$dep" "$root$dep"; if [ -L "$dep" ]; then target="$(readlink -f "$dep" 2>/dev/null || true)"; [ -n "$target" ] && copy_dep "$target"; fi; }; install -d -m 0755 "$root$(dirname "$curl_bin")"; cp -a "$curl_bin" "$root$curl_bin"; install -d -m 0755 "$root/usr/bin"; install -m 0755 "$curl_bin" "$root/usr/bin/curl"; ldd "$curl_bin" 2>/dev/null | awk "/=> \// { print \$3 } /^\// { print \$1 }" | sort -u | while IFS= read -r dep; do copy_dep "$dep"; done; fi''',
+  'sudo -n rm -f /tmp/atrust-lite-supervisor.new',
+  $buildSupervisorCommand,
+  $installSupervisorCommand,
   "sudo -n rm -f /srv/atrust-vpn/helper/atrust-lite-runtime.sh /srv/atrust-vpn/helper/start-helper.sh /srv/atrust-vpn/helper/atrust-sdk-helper /srv/atrust-vpn/helper/atrust-sdk-helper.new /srv/atrust-vpn/helper/atrust-sdk-helper.c /srv/atrust-vpn/helper/atrust-sdk-helper.py /srv/atrust-vpn/helper/atrust-socks-proxy.py /srv/atrust-vpn/helper/microsocks /srv/atrust-vpn/helper/microsocks.new /srv/atrust-vpn/helper/atrust-lite-supervisor.rs /srv/atrust-vpn/helper/*.bak-*",
   "sudo -n install -m 0755 /tmp/atrust-lite-host-run.sh /usr/local/sbin/atrust-lite-host-run",
-  "sudo -n install -m 0755 /tmp/atrust-vpn-run.sh /usr/local/sbin/atrust-vpn-run",
   "sudo -n install -m 0755 /tmp/atrust-socks-gate-sync.sh /usr/local/sbin/atrust-socks-gate-sync",
+  "sudo -n install -m 0755 /tmp/atrust-lite-log-prune.sh /usr/local/sbin/atrust-lite-log-prune",
   "sudo -n systemctl disable --now atrust-session-watchdog.service >/dev/null 2>&1 || true",
   "sudo -n rm -f /usr/local/sbin/atrust-session-watchdog /etc/systemd/system/atrust-session-watchdog.service",
   "sudo -n mkdir -p /etc/atrust-vpn",
@@ -81,18 +104,27 @@ $commands = @(
   'sudo -n bash -lc ''test -f /srv/atrust-vpn/root/.atrust-lite/socks-gate.state || printf "closed\n" > /srv/atrust-vpn/root/.atrust-lite/socks-gate.state''',
   "printf '%s\n' '[Unit]' 'Description=Synchronize aTrust SOCKS host gate' '' '[Service]' 'Type=oneshot' 'ExecStart=/usr/local/sbin/atrust-socks-gate-sync' | sudo -n tee /etc/systemd/system/atrust-socks-gate-sync.service >/dev/null",
   "printf '%s\n' '[Unit]' 'Description=Run aTrust SOCKS host gate when the supervisor changes state' '' '[Path]' 'PathChanged=/srv/atrust-vpn/root/.atrust-lite/socks-gate.state' 'Unit=atrust-socks-gate-sync.service' '' '[Install]' 'WantedBy=multi-user.target' | sudo -n tee /etc/systemd/system/atrust-socks-gate-sync.path >/dev/null",
+  "printf '%s\n' '[Unit]' 'Description=Prune aTrust Lite runtime logs' '' '[Service]' 'Type=oneshot' 'EnvironmentFile=-/etc/atrust-vpn/runtime.env' 'ExecStart=/usr/local/sbin/atrust-lite-log-prune' | sudo -n tee /etc/systemd/system/atrust-lite-log-prune.service >/dev/null",
+  "printf '%s\n' '[Unit]' 'Description=Prune aTrust Lite runtime logs hourly' '' '[Timer]' 'OnBootSec=10m' 'OnUnitActiveSec=1h' 'RandomizedDelaySec=5m' 'Persistent=true' 'Unit=atrust-lite-log-prune.service' '' '[Install]' 'WantedBy=timers.target' | sudo -n tee /etc/systemd/system/atrust-lite-log-prune.timer >/dev/null",
+  "sudo -n install -d -m 0755 /etc/systemd/journald.conf.d",
+  "printf '%s\n' '[Journal]' 'SystemMaxUse=64M' 'RuntimeMaxUse=16M' 'SystemKeepFree=1G' 'MaxRetentionSec=7day' 'MaxFileSec=1day' | sudo -n tee /etc/systemd/journald.conf.d/atrust-lite-retention.conf >/dev/null",
   "sudo -n systemctl daemon-reload",
   "sudo -n systemctl enable --now atrust-socks-gate-sync.path >/dev/null",
+  "sudo -n systemctl enable --now atrust-lite-log-prune.timer >/dev/null",
+  "sudo -n systemctl restart systemd-journald.service",
+  "sudo -n journalctl --vacuum-size=64M >/dev/null",
   "sudo -n systemctl start atrust-socks-gate-sync.service"
 )
 
 if ($Mode -eq "Docker") {
+  $commands += "sudo -n install -m 0755 /tmp/atrust-vpn-run.sh /usr/local/sbin/atrust-vpn-run"
   if ($Recreate) {
     $commands += "sudo -n docker rm -f atrust-vpn >/dev/null 2>&1 || true"
     $commands += "printf 'closed\n' | sudo -n tee /srv/atrust-vpn/root/.atrust-lite/socks-gate.state >/dev/null"
   }
   $commands += "sudo -n /usr/local/sbin/atrust-vpn-run"
 } else {
+  $commands += "sudo -n rm -f /usr/local/sbin/atrust-vpn-run /usr/local/sbin/atrust-socks-gate-sync.docker-bak"
   if ($Recreate) {
     $commands += "sudo -n systemctl stop atrust-lite-host.service >/dev/null 2>&1 || true"
     $commands += "printf 'closed\n' | sudo -n tee /srv/atrust-vpn/root/.atrust-lite/socks-gate.state >/dev/null"
@@ -106,4 +138,24 @@ if ($Mode -eq "Docker") {
 }
 $commands += "sudo -n /usr/local/sbin/atrust-socks-gate-sync >/dev/null"
 
-& ssh @sshOptions $remote ($commands -join " && ")
+$remoteScript = ($commands -join "`n") + "`n"
+$remoteScriptName = "atrust-lite-deploy-$PID.sh"
+$remoteScriptPath = "/tmp/$remoteScriptName"
+$localScriptPath = Join-Path ([IO.Path]::GetTempPath()) $remoteScriptName
+$deployExitCode = 1
+try {
+  $utf8NoBom = New-Object Text.UTF8Encoding($false)
+  [IO.File]::WriteAllText($localScriptPath, $remoteScript, $utf8NoBom)
+  & scp @sshOptions $localScriptPath "${remote}:$remoteScriptPath"
+  if ($LASTEXITCODE -ne 0) {
+    throw "failed to upload deployment script to $remote"
+  }
+  & ssh @sshOptions $remote "bash $remoteScriptPath"
+  $deployExitCode = $LASTEXITCODE
+} finally {
+  Remove-Item -LiteralPath $localScriptPath -Force -ErrorAction SilentlyContinue
+  & ssh @sshOptions $remote "rm -f $remoteScriptPath /tmp/atrust-lite-supervisor.prebuilt /tmp/atrust-lite-supervisor.new /tmp/atrust-lite-supervisor.rs /tmp/build-atrust-lite-supervisor.sh /tmp/atrust-lite-host-run.sh /tmp/atrust-vpn-run.sh /tmp/atrust-socks-gate-sync.sh /tmp/atrust-lite-log-prune.sh" 2>$null
+}
+if ($deployExitCode -ne 0) {
+  throw "aTrust Lite deployment failed on $remote"
+}
