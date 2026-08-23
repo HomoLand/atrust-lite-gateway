@@ -3219,7 +3219,7 @@ mod tests {
         ]);
         assert_eq!(
             parse_dns_a_response(&response, id).unwrap(),
-            vec!["10.225.56.59".parse().unwrap()]
+            vec![std::net::Ipv4Addr::new(10, 225, 56, 59)]
         );
         assert!(parse_dns_a_response(&response, id.wrapping_add(1)).is_err());
     }
