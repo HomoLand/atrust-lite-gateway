@@ -425,6 +425,12 @@ Assert-Contains $hostRun "ATRUST_SOCKS_MAX_CLIENTS" `
   "host-native runner must pass SOCKS client limits into the chroot"
 Assert-Contains $hostRun "ATRUST_SOCKS_HANDSHAKE_TIMEOUT_SECONDS" `
   "host-native runner must pass the bounded SOCKS handshake timeout into the chroot"
+Assert-Contains $hostRun "ATRUST_SOCKS_FALLBACK_DNS" `
+  "host-native runner must pass the opt-in SOCKS DNS fallback endpoint into the chroot"
+Assert-Contains $hostRun "ATRUST_SOCKS_FALLBACK_TLS_NAME" `
+  "host-native runner must pass the fallback resolver certificate name into the chroot"
+Assert-Contains $hostRun "ATRUST_SOCKS_FALLBACK_DOMAINS" `
+  "host-native runner must pass the SOCKS DNS fallback allowlist into the chroot"
 
 Assert-Contains $deploy "build-atrust-lite-supervisor.sh" `
   "deploy must use the runtime-compatible supervisor builder"
@@ -545,6 +551,12 @@ Assert-Contains $supervisor 'ATRUST_SOCKS_MAX_CLIENTS", "256"' `
   "Rust supervisor must leave enough headroom for OpenClash reconnect bursts"
 Assert-Contains $supervisor "ATRUST_SOCKS_IO_TIMEOUT_SECONDS" `
   "Rust supervisor must bound idle SOCKS relay lifetime"
+Assert-Contains $supervisor "ATRUST_SOCKS_FALLBACK_DNS" `
+  "Rust supervisor must support an opt-in DNS-over-TLS fallback for empty SOCKS lookups"
+Assert-Contains $supervisor "TlsResponseMode::DnsFrame" `
+  "Rust supervisor must use framed DNS over a certificate-verified TLS session"
+Assert-Contains $supervisor "dns_fallback.matches(host)" `
+  "Rust supervisor must restrict fallback DNS to explicitly allowlisted domains"
 Assert-Contains $supervisor '"ATRUST_SOCKS_HANDSHAKE_TIMEOUT_SECONDS",' `
   "Rust supervisor must expire incomplete SOCKS handshakes quickly"
 Assert-Contains $supervisor 'self.socks_handshake_timeout_seconds = value.parse().unwrap_or(10)' `

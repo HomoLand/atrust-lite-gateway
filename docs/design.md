@@ -155,6 +155,13 @@ Runtime values:
   handshake; defaults to `10` so half-open clients release capacity quickly.
 - `ATRUST_SOCKS_IO_TIMEOUT_SECONDS`: idle timeout for an established relay;
   defaults to `120`.
+- `ATRUST_SOCKS_FALLBACK_DNS`: optional DNS-over-TLS endpoint used only when
+  normal name resolution returns no address for an allowlisted domain.
+- `ATRUST_SOCKS_FALLBACK_TLS_NAME`: certificate name and SNI for the fallback
+  resolver.
+- `ATRUST_SOCKS_FALLBACK_DOMAINS`: comma- or whitespace-separated domain
+  suffix allowlist. All three fallback settings are required; normal aTrust
+  DNS answers always take precedence.
 - `ATRUST_WATCHDOG_INTERVAL_SECONDS`: stale-session check interval; set to `0`
   to disable.
 - `ATRUST_KEEPALIVE_URLS`: optional comma- or whitespace-separated HTTP(S)

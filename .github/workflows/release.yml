@@ -25,9 +25,14 @@ jobs:
             -v "$PWD:/work" \
             -w /work \
             rust:bookworm \
-            rustc --edition=2021 -C opt-level=z -C strip=symbols \
-              -o dist/atrust-lite-supervisor \
-              scripts/atrust-lite-supervisor.rs
+            sh -lc '
+              rustc --edition=2021 --test scripts/atrust-lite-supervisor.rs \
+                -o /tmp/atrust-lite-supervisor-tests
+              /tmp/atrust-lite-supervisor-tests
+              rustc --edition=2021 -C opt-level=z -C strip=symbols \
+                -o dist/atrust-lite-supervisor \
+                scripts/atrust-lite-supervisor.rs
+            '
           tar -C dist -czf dist/atrust-lite-supervisor-x86_64-unknown-linux-gnu.tar.gz atrust-lite-supervisor
           sha256sum dist/atrust-lite-supervisor-x86_64-unknown-linux-gnu.tar.gz \
             > dist/atrust-lite-supervisor-x86_64-unknown-linux-gnu.tar.gz.sha256

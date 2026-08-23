@@ -160,6 +160,18 @@ overridden with `ATRUST_SOCKS_MAX_CLIENTS`,
 `ATRUST_SOCKS_HANDSHAKE_TIMEOUT_SECONDS`, and
 `ATRUST_SOCKS_IO_TIMEOUT_SECONDS` in the same runtime environment file.
 
+If aTrust's resolver intentionally returns no address for a company hostname
+that is nevertheless reachable through the tunnel, the embedded SOCKS server
+can use an allowlisted DNS-over-TLS fallback. The normal aTrust answer always
+wins; fallback runs only for an empty or failed lookup, only for the configured
+domain suffixes, and verifies the resolver certificate.
+
+```dotenv
+ATRUST_SOCKS_FALLBACK_DNS=223.5.5.5:853
+ATRUST_SOCKS_FALLBACK_TLS_NAME=dns.alidns.com
+ATRUST_SOCKS_FALLBACK_DOMAINS=internal.example.com,corp.example.net
+```
+
 The host installer also enables an hourly log-prune timer. Closed aTrust logs
 are retained for at most 7 days and capped at 256 MiB; supervisor state logs
 are capped at 64 MiB. Recently modified and open files are never removed.

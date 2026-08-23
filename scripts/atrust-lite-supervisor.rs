@@ -111,6 +111,9 @@ struct Config {
     socks_max_clients: usize,
     socks_handshake_timeout_seconds: u64,
     socks_io_timeout_seconds: u64,
+    socks_fallback_dns: String,
+    socks_fallback_tls_name: String,
+    socks_fallback_domains: String,
     sdk_api_log: String,
     pending_sms_ttl_seconds: i64,
     vpn_tun: String,
@@ -169,6 +172,9 @@ impl Config {
             socks_io_timeout_seconds: env_value("ATRUST_SOCKS_IO_TIMEOUT_SECONDS", "120")
                 .parse()
                 .unwrap_or(120),
+            socks_fallback_dns: env_value("ATRUST_SOCKS_FALLBACK_DNS", ""),
+            socks_fallback_tls_name: env_value("ATRUST_SOCKS_FALLBACK_TLS_NAME", ""),
+            socks_fallback_domains: env_value("ATRUST_SOCKS_FALLBACK_DOMAINS", ""),
             sdk_api_log: env_value("ATRUST_SDK_API_LOG", DEFAULT_SDK_API_LOG),
             pending_sms_ttl_seconds: env_value("ATRUST_PENDING_SMS_TTL_SECONDS", "300")
                 .parse()
@@ -266,6 +272,9 @@ impl Config {
             "ATRUST_SOCKS_IO_TIMEOUT_SECONDS" => {
                 self.socks_io_timeout_seconds = value.parse().unwrap_or(120)
             }
+            "ATRUST_SOCKS_FALLBACK_DNS" => self.socks_fallback_dns = value,
+            "ATRUST_SOCKS_FALLBACK_TLS_NAME" => self.socks_fallback_tls_name = value,
+            "ATRUST_SOCKS_FALLBACK_DOMAINS" => self.socks_fallback_domains = value,
             "ATRUST_SDK_API_LOG" => self.sdk_api_log = value,
             "ATRUST_PENDING_SMS_TTL_SECONDS" => {
                 self.pending_sms_ttl_seconds = value.parse().unwrap_or(300)
@@ -308,6 +317,20 @@ impl Config {
             .filter(|value| !value.is_empty())
             .map(str::to_string)
             .collect()
+    }
+
+    fn socks_dns_fallback(&self) -> SocksDnsFallback {
+        SocksDnsFallback {
+            resolver: self.socks_fallback_dns.trim().to_string(),
+            tls_name: self.socks_fallback_tls_name.trim().to_string(),
+            domains: self
+                .socks_fallback_domains
+                .split(|ch: char| ch == ',' || ch.is_ascii_whitespace())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| value.trim_start_matches('.').to_ascii_lowercase())
+                .collect(),
+        }
     }
 }
 
@@ -419,6 +442,12 @@ impl Sdk {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TlsResponseMode {
+    Http,
+    DnsFrame,
+}
+
 struct OpenSslApi {
     handle: *mut c_void,
     tls_client_method: TlsClientMethod,
@@ -490,6 +519,17 @@ impl OpenSslApi {
     }
 
     fn send_request(&self, stream: &TcpStream, host: &str, request: &[u8]) -> Result<(), String> {
+        let response = self.exchange(stream, host, request, TlsResponseMode::Http)?;
+        validate_http_response(&response)
+    }
+
+    fn exchange(
+        &self,
+        stream: &TcpStream,
+        host: &str,
+        request: &[u8],
+        response_mode: TlsResponseMode,
+    ) -> Result<Vec<u8>, String> {
         if !Path::new(DEFAULT_CA_BUNDLE).is_file() {
             return Err(format!("TLS CA bundle is missing: {}", DEFAULT_CA_BUNDLE));
         }
@@ -498,20 +538,21 @@ impl OpenSslApi {
         if ctx.is_null() {
             return Err("TLS context creation failed".to_string());
         }
-        let result = self.send_request_with_ctx(ctx, stream, host, request);
+        let result = self.exchange_with_ctx(ctx, stream, host, request, response_mode);
         unsafe {
             (self.ctx_free)(ctx);
         }
         result
     }
 
-    fn send_request_with_ctx(
+    fn exchange_with_ctx(
         &self,
         ctx: *mut c_void,
         stream: &TcpStream,
         host: &str,
         request: &[u8],
-    ) -> Result<(), String> {
+        response_mode: TlsResponseMode,
+    ) -> Result<Vec<u8>, String> {
         let ca_bundle = CString::new(DEFAULT_CA_BUNDLE).expect("static CA bundle path");
         let ca_loaded =
             unsafe { (self.ctx_load_verify_locations)(ctx, ca_bundle.as_ptr(), ptr::null()) };
@@ -582,25 +623,57 @@ impl OpenSslApi {
                 written += count as usize;
             }
 
-            let mut response = [0u8; 4096];
-            let count = unsafe {
-                (self.ssl_read)(
-                    ssl,
-                    response.as_mut_ptr() as *mut c_void,
-                    response.len() as c_int,
-                )
+            let response = match response_mode {
+                TlsResponseMode::Http => {
+                    let mut response = vec![0u8; 4096];
+                    let count = unsafe {
+                        (self.ssl_read)(
+                            ssl,
+                            response.as_mut_ptr() as *mut c_void,
+                            response.len() as c_int,
+                        )
+                    };
+                    if count <= 0 {
+                        return Err(self.ssl_error("response read", ssl, count));
+                    }
+                    response.truncate(count as usize);
+                    response
+                }
+                TlsResponseMode::DnsFrame => {
+                    let mut length = [0u8; 2];
+                    self.ssl_read_exact(ssl, &mut length)?;
+                    let length = u16::from_be_bytes(length) as usize;
+                    if length < 12 {
+                        return Err(format!("DNS over TLS returned a short frame ({})", length));
+                    }
+                    let mut response = vec![0u8; length];
+                    self.ssl_read_exact(ssl, &mut response)?;
+                    response
+                }
             };
-            if count <= 0 {
-                return Err(self.ssl_error("response read", ssl, count));
-            }
-            validate_http_response(&response[..count as usize])?;
             let _ = unsafe { (self.ssl_shutdown)(ssl) };
-            Ok(())
+            Ok(response)
         })();
         unsafe {
             (self.ssl_free)(ssl);
         }
         result
+    }
+
+    fn ssl_read_exact(&self, ssl: *mut c_void, output: &mut [u8]) -> Result<(), String> {
+        let mut read = 0usize;
+        while read < output.len() {
+            let remaining = output.len() - read;
+            let chunk = remaining.min(c_int::MAX as usize) as c_int;
+            let count = unsafe {
+                (self.ssl_read)(ssl, output[read..].as_mut_ptr() as *mut c_void, chunk)
+            };
+            if count <= 0 {
+                return Err(self.ssl_error("response read", ssl, count));
+            }
+            read += count as usize;
+        }
+        Ok(())
     }
 
     fn ssl_error(&self, operation: &str, ssl: *mut c_void, result: c_int) -> String {
@@ -617,6 +690,191 @@ impl Drop for OpenSslApi {
     }
 }
 
+#[derive(Clone)]
+struct SocksDnsFallback {
+    resolver: String,
+    tls_name: String,
+    domains: Vec<String>,
+}
+
+impl SocksDnsFallback {
+    fn matches(&self, host: &str) -> bool {
+        if self.resolver.is_empty()
+            || self.tls_name.is_empty()
+            || self.domains.is_empty()
+            || host.parse::<std::net::IpAddr>().is_ok()
+        {
+            return false;
+        }
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        self.domains
+            .iter()
+            .any(|domain| host == *domain || host.ends_with(&format!(".{}", domain)))
+    }
+
+    fn resolve_ipv4(&self, host: &str) -> io::Result<Vec<Ipv4Addr>> {
+        query_ipv4_over_tls(&self.resolver, &self.tls_name, host).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("fallback DNS failed for {}: {}", host, err),
+            )
+        })
+    }
+}
+
+fn build_dns_a_query(host: &str, id: u16) -> Result<Vec<u8>, String> {
+    let host = host.trim_end_matches('.');
+    if host.is_empty() || host.len() > 253 {
+        return Err("DNS name is empty or too long".to_string());
+    }
+    let mut query = Vec::with_capacity(host.len() + 18);
+    query.extend_from_slice(&id.to_be_bytes());
+    query.extend_from_slice(&0x0100u16.to_be_bytes());
+    query.extend_from_slice(&1u16.to_be_bytes());
+    query.extend_from_slice(&0u16.to_be_bytes());
+    query.extend_from_slice(&0u16.to_be_bytes());
+    query.extend_from_slice(&0u16.to_be_bytes());
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 || !label.is_ascii() {
+            return Err("DNS name contains an invalid label".to_string());
+        }
+        query.push(label.len() as u8);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.push(0);
+    query.extend_from_slice(&1u16.to_be_bytes());
+    query.extend_from_slice(&1u16.to_be_bytes());
+    Ok(query)
+}
+
+fn skip_dns_name(packet: &[u8], mut offset: usize) -> Result<usize, String> {
+    loop {
+        let length = *packet
+            .get(offset)
+            .ok_or_else(|| "DNS name exceeds packet".to_string())?;
+        if length == 0 {
+            return Ok(offset + 1);
+        }
+        if length & 0xc0 == 0xc0 {
+            if packet.get(offset + 1).is_none() {
+                return Err("DNS compression pointer is truncated".to_string());
+            }
+            return Ok(offset + 2);
+        }
+        if length & 0xc0 != 0 {
+            return Err("DNS name has an invalid label type".to_string());
+        }
+        offset = offset
+            .checked_add(1 + length as usize)
+            .ok_or_else(|| "DNS name offset overflow".to_string())?;
+        if offset > packet.len() {
+            return Err("DNS label exceeds packet".to_string());
+        }
+    }
+}
+
+fn dns_u16(packet: &[u8], offset: usize) -> Result<u16, String> {
+    let bytes = packet
+        .get(offset..offset + 2)
+        .ok_or_else(|| "DNS field is truncated".to_string())?;
+    Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
+}
+
+fn parse_dns_a_response(packet: &[u8], expected_id: u16) -> Result<Vec<Ipv4Addr>, String> {
+    if packet.len() < 12 {
+        return Err("DNS response is shorter than its header".to_string());
+    }
+    if dns_u16(packet, 0)? != expected_id {
+        return Err("DNS response ID does not match the query".to_string());
+    }
+    let flags = dns_u16(packet, 2)?;
+    if flags & 0x8000 == 0 {
+        return Err("DNS packet is not a response".to_string());
+    }
+    if flags & 0x000f != 0 {
+        return Err(format!("DNS response returned rcode {}", flags & 0x000f));
+    }
+    let questions = dns_u16(packet, 4)? as usize;
+    let answers = dns_u16(packet, 6)? as usize;
+    let mut offset = 12usize;
+    for _ in 0..questions {
+        offset = skip_dns_name(packet, offset)?;
+        offset = offset
+            .checked_add(4)
+            .filter(|value| *value <= packet.len())
+            .ok_or_else(|| "DNS question is truncated".to_string())?;
+    }
+    let mut addresses = Vec::new();
+    for _ in 0..answers {
+        offset = skip_dns_name(packet, offset)?;
+        let record_type = dns_u16(packet, offset)?;
+        let class = dns_u16(packet, offset + 2)?;
+        let data_length = dns_u16(packet, offset + 8)? as usize;
+        offset = offset
+            .checked_add(10)
+            .ok_or_else(|| "DNS answer offset overflow".to_string())?;
+        let data = packet
+            .get(offset..offset + data_length)
+            .ok_or_else(|| "DNS answer data is truncated".to_string())?;
+        if record_type == 1 && class == 1 && data.len() == 4 {
+            addresses.push(Ipv4Addr::new(data[0], data[1], data[2], data[3]));
+        }
+        offset += data_length;
+    }
+    if addresses.is_empty() {
+        return Err("DNS response contains no IPv4 address".to_string());
+    }
+    Ok(addresses)
+}
+
+fn query_ipv4_over_tls(
+    resolver: &str,
+    tls_name: &str,
+    host: &str,
+) -> Result<Vec<Ipv4Addr>, String> {
+    let timeout = Duration::from_secs(8);
+    let mut stream = None;
+    let mut last_error = None;
+    let resolver_addresses = resolver
+        .to_socket_addrs()
+        .map_err(|err| format!("invalid fallback DNS endpoint {}: {}", resolver, err))?;
+    for address in resolver_addresses {
+        match TcpStream::connect_timeout(&address, timeout) {
+            Ok(candidate) => {
+                stream = Some(candidate);
+                break;
+            }
+            Err(err) => last_error = Some(err),
+        }
+    }
+    let stream = stream.ok_or_else(|| {
+        format!(
+            "could not connect to fallback DNS {}: {}",
+            resolver,
+            last_error
+                .map(|err| err.to_string())
+                .unwrap_or_else(|| "no address".to_string())
+        )
+    })?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let query_id = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos() as u16;
+    let query = build_dns_a_query(host, query_id)?;
+    let mut framed_query = Vec::with_capacity(query.len() + 2);
+    framed_query.extend_from_slice(&(query.len() as u16).to_be_bytes());
+    framed_query.extend_from_slice(&query);
+    let response = OpenSslApi::load()?.exchange(
+        &stream,
+        tls_name,
+        &framed_query,
+        TlsResponseMode::DnsFrame,
+    )?;
+    parse_dns_a_response(&response, query_id)
+}
+
 struct SocksServer {
     running: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -631,6 +889,7 @@ impl SocksServer {
         max_clients: usize,
         handshake_timeout_seconds: u64,
         io_timeout_seconds: u64,
+        dns_fallback: SocksDnsFallback,
     ) -> Result<Self, String> {
         let bind = format!("{}:{}", bind_addr, port);
         let listener =
@@ -640,6 +899,7 @@ impl SocksServer {
             .map_err(|err| format!("set nonblocking {} failed: {}", bind, err))?;
         let running = Arc::new(AtomicBool::new(true));
         let accept_running = Arc::clone(&running);
+        let dns_fallback = Arc::new(dns_fallback);
         let handle = thread::spawn(move || {
             socks_accept_loop(
                 listener,
@@ -647,6 +907,7 @@ impl SocksServer {
                 max_clients,
                 handshake_timeout_seconds,
                 io_timeout_seconds,
+                dns_fallback,
             )
         });
         Ok(Self {
@@ -1447,6 +1708,7 @@ impl Supervisor {
             self.cfg.socks_max_clients,
             self.cfg.socks_handshake_timeout_seconds,
             self.cfg.socks_io_timeout_seconds,
+            self.cfg.socks_dns_fallback(),
         ) {
             Ok(socks) => self.socks = Some(socks),
             Err(_) => {
@@ -2364,6 +2626,7 @@ fn socks_accept_loop(
     max_clients: usize,
     handshake_timeout_seconds: u64,
     io_timeout_seconds: u64,
+    dns_fallback: Arc<SocksDnsFallback>,
 ) {
     let mut last_capacity_log = None;
     let mut rejected_since_log = 0usize;
@@ -2391,10 +2654,15 @@ fn socks_accept_loop(
                     let _ = stream.shutdown(Shutdown::Both);
                     continue;
                 }
+                let dns_fallback = Arc::clone(&dns_fallback);
                 thread::spawn(move || {
                     let _active = ActiveSocksClient;
-                    if let Err(err) =
-                        handle_socks_client(stream, handshake_timeout_seconds, io_timeout_seconds)
+                    if let Err(err) = handle_socks_client(
+                        stream,
+                        handshake_timeout_seconds,
+                        io_timeout_seconds,
+                        &dns_fallback,
+                    )
                     {
                         eprintln!("socks client failed: {}", err);
                     }
@@ -2419,6 +2687,7 @@ fn handle_socks_client(
     mut client: TcpStream,
     handshake_timeout_seconds: u64,
     io_timeout_seconds: u64,
+    dns_fallback: &SocksDnsFallback,
 ) -> io::Result<()> {
     let handshake_timeout = Duration::from_secs(handshake_timeout_seconds.max(1));
     let io_timeout = Duration::from_secs(io_timeout_seconds.max(5));
@@ -2481,7 +2750,7 @@ fn handle_socks_client(
     client.read_exact(&mut port_raw)?;
     let port = u16::from_be_bytes(port_raw);
 
-    let remote = match connect_target(&host, port) {
+    let remote = match connect_target(&host, port, dns_fallback) {
         Ok(remote) => remote,
         Err(err) => {
             let code = match err.kind() {
@@ -2498,7 +2767,11 @@ fn handle_socks_client(
     relay_tcp(client, remote, io_timeout)
 }
 
-fn connect_target(host: &str, port: u16) -> io::Result<TcpStream> {
+fn connect_target(
+    host: &str,
+    port: u16,
+    dns_fallback: &SocksDnsFallback,
+) -> io::Result<TcpStream> {
     let timeout = Duration::from_secs(
         env::var("ATRUST_SOCKS_CONNECT_TIMEOUT_SECONDS")
             .ok()
@@ -2506,8 +2779,37 @@ fn connect_target(host: &str, port: u16) -> io::Result<TcpStream> {
             .filter(|value| *value > 0)
             .unwrap_or(10),
     );
+    let mut addresses = match (host, port).to_socket_addrs() {
+        Ok(addresses) => addresses.collect::<Vec<_>>(),
+        Err(_) if dns_fallback.matches(host) => {
+            eprintln!("socks DNS returned no address for {}; trying fallback", host);
+            let resolved = dns_fallback.resolve_ipv4(host)?;
+            eprintln!(
+                "socks fallback DNS resolved {} to {}",
+                host,
+                resolved
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            resolved
+                .into_iter()
+                .map(|address| (address, port).into())
+                .collect::<Vec<_>>()
+        }
+        Err(err) => return Err(err),
+    };
+    if addresses.is_empty() && dns_fallback.matches(host) {
+        eprintln!("socks DNS returned no address for {}; trying fallback", host);
+        addresses = dns_fallback
+            .resolve_ipv4(host)?
+            .into_iter()
+            .map(|address| (address, port).into())
+            .collect();
+    }
     let mut last_err = None;
-    for address in (host, port).to_socket_addrs()? {
+    for address in addresses {
         match TcpStream::connect_timeout(&address, timeout) {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
@@ -2865,7 +3167,10 @@ fn reap_children() {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_keepalive_target, socks_client_allowed, validate_http_response};
+    use super::{
+        build_dns_a_query, parse_dns_a_response, parse_keepalive_target, socks_client_allowed,
+        validate_http_response, SocksDnsFallback,
+    };
 
     #[test]
     fn socks_capacity_accepts_normal_clients_below_limit() {
@@ -2882,6 +3187,41 @@ mod tests {
     #[test]
     fn zero_socks_capacity_limit_is_unbounded() {
         assert!(socks_client_allowed(usize::MAX, 0, false));
+    }
+
+    #[test]
+    fn socks_dns_fallback_requires_an_allowlisted_domain() {
+        let fallback = SocksDnsFallback {
+            resolver: "223.5.5.5:853".to_string(),
+            tls_name: "dns.alidns.com".to_string(),
+            domains: vec!["wanyol.com".to_string(), "oppoit.com".to_string()],
+        };
+        assert!(fallback.matches("tower.wanyol.com"));
+        assert!(fallback.matches("WANYOL.COM."));
+        assert!(!fallback.matches("notwanyol.com"));
+        assert!(!fallback.matches("example.com"));
+        assert!(!fallback.matches("10.225.56.59"));
+    }
+
+    #[test]
+    fn dns_query_and_compressed_a_response_round_trip() {
+        let id = 0x4a31;
+        let query = build_dns_a_query("tower.wanyol.com", id).unwrap();
+        assert_eq!(&query[0..2], &id.to_be_bytes());
+        assert!(build_dns_a_query("bad..example", id).is_err());
+
+        let mut response = query;
+        response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+        response[6..8].copy_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&[
+            0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 10,
+            225, 56, 59,
+        ]);
+        assert_eq!(
+            parse_dns_a_response(&response, id).unwrap(),
+            vec!["10.225.56.59".parse().unwrap()]
+        );
+        assert!(parse_dns_a_response(&response, id.wrapping_add(1)).is_err());
     }
 
     #[test]
