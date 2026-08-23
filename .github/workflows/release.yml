@@ -25,7 +25,7 @@ jobs:
             -v "$PWD:/work" \
             -w /work \
             rust:bookworm \
-            sh -lc '
+            sh -ec '
               rustc --edition=2021 --test scripts/atrust-lite-supervisor.rs \
                 -o /tmp/atrust-lite-supervisor-tests
               /tmp/atrust-lite-supervisor-tests
