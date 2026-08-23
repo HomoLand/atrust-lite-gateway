@@ -503,6 +503,8 @@ Assert-Contains $deploy "SystemMaxUse=64M" `
 
 Assert-Contains $dnsFacadeRedirect 'CHAIN="ATRUST_DNS_FACADE"' `
   "DNS facade redirect must use a dedicated idempotent chain"
+Assert-Contains $dnsFacadeRedirect 'iptables -t nat -D OUTPUT "${rule_number}"' `
+  "DNS facade redirect must remove pre-existing jumps before reinstalling"
 Assert-Contains $dnsFacadeRedirect '-j DNAT --to-destination "${dns_host}:${dns_port}"' `
   "DNS facade redirect must preserve the facade bind address on local OUTPUT"
 Assert-Contains $dnsFacadeRedirect 'iptables -t nat -I OUTPUT 1 -d "${dns_host}/32"' `

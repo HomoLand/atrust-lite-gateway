@@ -15,8 +15,11 @@ dns_host="${ATRUST_BOOTSTRAP_DNS_PRIMARY:-}"
 dns_port="${ATRUST_DNS_FACADE_PORT:-}"
 
 iptables -t nat -N "${CHAIN}" >/dev/null 2>&1 || true
-while iptables -t nat -D OUTPUT -j "${CHAIN}" >/dev/null 2>&1; do
-  :
+while rule_number="$(
+  iptables -t nat -L OUTPUT --line-numbers -n |
+    awk -v chain="${CHAIN}" '$2 == chain { print $1; exit }'
+)" && [[ -n "${rule_number}" ]]; do
+  iptables -t nat -D OUTPUT "${rule_number}"
 done
 iptables -t nat -F "${CHAIN}"
 
