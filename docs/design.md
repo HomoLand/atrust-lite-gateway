@@ -162,6 +162,11 @@ Runtime values:
 - `ATRUST_SOCKS_FALLBACK_DOMAINS`: comma- or whitespace-separated domain
   suffix allowlist. All three fallback settings are required; normal aTrust
   DNS answers always take precedence.
+- `ATRUST_DNS_FACADE_PORT`: optional local DNS facade port. When set, the
+  host-native service installs an idempotent OUTPUT DNAT from the configured
+  primary bootstrap resolver on port 53 before entering the chroot. Set both
+  bootstrap resolvers to the facade host so LAN DNS interception cannot feed
+  router fake-IP addresses back into the embedded SOCKS resolver.
 - `ATRUST_WATCHDOG_INTERVAL_SECONDS`: stale-session check interval; set to `0`
   to disable.
 - `ATRUST_KEEPALIVE_URLS`: optional comma- or whitespace-separated HTTP(S)

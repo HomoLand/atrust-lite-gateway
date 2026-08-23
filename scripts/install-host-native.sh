@@ -187,6 +187,7 @@ fi
 copy_elf_deps_to_root "${HOST_ROOT}/opt/atrust-lite/atrust-lite-supervisor"
 
 install -m 0755 "${REPO_ROOT}/scripts/atrust-lite-host-run.sh" /usr/local/sbin/atrust-lite-host-run
+install -m 0755 "${REPO_ROOT}/scripts/atrust-dns-facade-redirect.sh" /usr/local/sbin/atrust-dns-facade-redirect
 install -m 0755 "${REPO_ROOT}/scripts/atrust-socks-gate-sync.sh" /usr/local/sbin/atrust-socks-gate-sync
 install -m 0755 "${REPO_ROOT}/scripts/atrust-lite-log-prune.sh" /usr/local/sbin/atrust-lite-log-prune
 
@@ -210,6 +211,9 @@ if [[ ! -f "${RUNTIME_ENV_FILE}" ]]; then
 # ATRUST_SOCKS_FALLBACK_DNS=223.5.5.5:853
 # ATRUST_SOCKS_FALLBACK_TLS_NAME=dns.alidns.com
 # ATRUST_SOCKS_FALLBACK_DOMAINS=internal.example.com
+# ATRUST_BOOTSTRAP_DNS_PRIMARY=192.0.2.10
+# ATRUST_BOOTSTRAP_DNS_SECONDARY=192.0.2.10
+# ATRUST_DNS_FACADE_PORT=5354
 EOF
   chmod 0644 "${RUNTIME_ENV_FILE}"
 fi
@@ -246,6 +250,7 @@ After=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=-${RUNTIME_ENV_FILE}
+ExecStartPre=/usr/local/sbin/atrust-dns-facade-redirect
 ExecStart=/usr/local/sbin/atrust-lite-host-run run
 ExecStopPost=/usr/local/sbin/atrust-lite-host-run umount
 Restart=always

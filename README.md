@@ -172,6 +172,19 @@ ATRUST_SOCKS_FALLBACK_TLS_NAME=dns.alidns.com
 ATRUST_SOCKS_FALLBACK_DOMAINS=internal.example.com,corp.example.net
 ```
 
+When the gateway has a local DNS facade on a non-standard port, keep the
+chroot resolver off LAN DNS interception and install an idempotent OUTPUT DNAT
+before the supervisor starts:
+
+```dotenv
+ATRUST_BOOTSTRAP_DNS_PRIMARY=192.0.2.10
+ATRUST_BOOTSTRAP_DNS_SECONDARY=192.0.2.10
+ATRUST_DNS_FACADE_PORT=5354
+```
+
+Both resolver addresses should be the facade host. The redirect is disabled
+when `ATRUST_DNS_FACADE_PORT` is unset.
+
 The host installer also enables an hourly log-prune timer. Closed aTrust logs
 are retained for at most 7 days and capped at 256 MiB; supervisor state logs
 are capped at 64 MiB. Recently modified and open files are never removed.

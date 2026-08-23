@@ -48,6 +48,7 @@ $files = @(
   "atrust-lite-supervisor.rs",
   "build-atrust-lite-supervisor.sh",
   "atrust-lite-host-run.sh",
+  "atrust-dns-facade-redirect.sh",
   "atrust-vpn-run.sh",
   "atrust-socks-gate-sync.sh",
   "atrust-lite-log-prune.sh"
@@ -77,6 +78,7 @@ $remoteFiles = @(
   "/tmp/atrust-lite-supervisor.rs",
   "/tmp/build-atrust-lite-supervisor.sh",
   "/tmp/atrust-lite-host-run.sh",
+  "/tmp/atrust-dns-facade-redirect.sh",
   "/tmp/atrust-vpn-run.sh",
   "/tmp/atrust-socks-gate-sync.sh",
   "/tmp/atrust-lite-log-prune.sh"
@@ -85,13 +87,14 @@ $remoteFiles = @(
 $commands = @(
   "set -e",
   "perl -pi -e 's/\r$//' $remoteFiles",
-  "bash -n /tmp/build-atrust-lite-supervisor.sh /tmp/atrust-lite-host-run.sh /tmp/atrust-vpn-run.sh /tmp/atrust-socks-gate-sync.sh /tmp/atrust-lite-log-prune.sh",
+  "bash -n /tmp/build-atrust-lite-supervisor.sh /tmp/atrust-lite-host-run.sh /tmp/atrust-dns-facade-redirect.sh /tmp/atrust-vpn-run.sh /tmp/atrust-socks-gate-sync.sh /tmp/atrust-lite-log-prune.sh",
   "sudo -n install -d -m 0755 /srv/atrust-vpn/helper",
   'sudo -n rm -f /tmp/atrust-lite-supervisor.new',
   $buildSupervisorCommand,
   $installSupervisorCommand,
   "sudo -n rm -f /srv/atrust-vpn/helper/atrust-lite-runtime.sh /srv/atrust-vpn/helper/start-helper.sh /srv/atrust-vpn/helper/atrust-sdk-helper /srv/atrust-vpn/helper/atrust-sdk-helper.new /srv/atrust-vpn/helper/atrust-sdk-helper.c /srv/atrust-vpn/helper/atrust-sdk-helper.py /srv/atrust-vpn/helper/atrust-socks-proxy.py /srv/atrust-vpn/helper/microsocks /srv/atrust-vpn/helper/microsocks.new /srv/atrust-vpn/helper/atrust-lite-supervisor.rs /srv/atrust-vpn/helper/*.bak-*",
   "sudo -n install -m 0755 /tmp/atrust-lite-host-run.sh /usr/local/sbin/atrust-lite-host-run",
+  "sudo -n install -m 0755 /tmp/atrust-dns-facade-redirect.sh /usr/local/sbin/atrust-dns-facade-redirect",
   "sudo -n install -m 0755 /tmp/atrust-socks-gate-sync.sh /usr/local/sbin/atrust-socks-gate-sync",
   "sudo -n install -m 0755 /tmp/atrust-lite-log-prune.sh /usr/local/sbin/atrust-lite-log-prune",
   "sudo -n systemctl disable --now atrust-session-watchdog.service >/dev/null 2>&1 || true",
@@ -100,6 +103,7 @@ $commands = @(
   'sudo -n bash -lc ''test -f /etc/atrust-vpn/runtime.env || printf "# SDK-only aTrust runtime; optional non-secret bootstrap/proxy overrides go here\n" > /etc/atrust-vpn/runtime.env''',
   "sudo -n mkdir -p /etc/systemd/system/atrust-lite-host.service.d",
   "printf '%s\n' '[Service]' 'LimitNOFILE=65535' 'TasksMax=4096' | sudo -n tee /etc/systemd/system/atrust-lite-host.service.d/limits.conf >/dev/null",
+  "printf '%s\n' '[Service]' 'ExecStartPre=/usr/local/sbin/atrust-dns-facade-redirect' | sudo -n tee /etc/systemd/system/atrust-lite-host.service.d/dns-facade.conf >/dev/null",
   "sudo -n mkdir -p /srv/atrust-vpn/root/.atrust-lite",
   'sudo -n bash -lc ''test -f /srv/atrust-vpn/root/.atrust-lite/socks-gate.state || printf "closed\n" > /srv/atrust-vpn/root/.atrust-lite/socks-gate.state''',
   "printf '%s\n' '[Unit]' 'Description=Synchronize aTrust SOCKS host gate' '' '[Service]' 'Type=oneshot' 'ExecStart=/usr/local/sbin/atrust-socks-gate-sync' | sudo -n tee /etc/systemd/system/atrust-socks-gate-sync.service >/dev/null",
@@ -154,7 +158,7 @@ try {
   $deployExitCode = $LASTEXITCODE
 } finally {
   Remove-Item -LiteralPath $localScriptPath -Force -ErrorAction SilentlyContinue
-  & ssh @sshOptions $remote "rm -f $remoteScriptPath /tmp/atrust-lite-supervisor.prebuilt /tmp/atrust-lite-supervisor.new /tmp/atrust-lite-supervisor.rs /tmp/build-atrust-lite-supervisor.sh /tmp/atrust-lite-host-run.sh /tmp/atrust-vpn-run.sh /tmp/atrust-socks-gate-sync.sh /tmp/atrust-lite-log-prune.sh" 2>$null
+  & ssh @sshOptions $remote "rm -f $remoteScriptPath /tmp/atrust-lite-supervisor.prebuilt /tmp/atrust-lite-supervisor.new /tmp/atrust-lite-supervisor.rs /tmp/build-atrust-lite-supervisor.sh /tmp/atrust-lite-host-run.sh /tmp/atrust-dns-facade-redirect.sh /tmp/atrust-vpn-run.sh /tmp/atrust-socks-gate-sync.sh /tmp/atrust-lite-log-prune.sh" 2>$null
 }
 if ($deployExitCode -ne 0) {
   throw "aTrust Lite deployment failed on $remote"

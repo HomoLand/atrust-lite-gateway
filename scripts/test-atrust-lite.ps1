@@ -53,6 +53,7 @@ $logPrune = Read-RepoText "scripts\atrust-lite-log-prune.sh"
 $initRuntime = Read-RepoText "scripts\init-atrust-runtime.sh"
 $installHost = Read-RepoText "scripts\install-host-native.sh"
 $hostRun = Read-RepoText "scripts\atrust-lite-host-run.sh"
+$dnsFacadeRedirect = Read-RepoText "scripts\atrust-dns-facade-redirect.sh"
 $slimDockerfile = Read-RepoText "scripts\Dockerfile.slim"
 $scratchDockerfile = Read-RepoText "scripts\Dockerfile.scratch"
 $vpnRun = Read-RepoText "scripts\atrust-vpn-run.sh"
@@ -80,6 +81,7 @@ $publicText = @(
   $initRuntime,
   $installHost,
   $hostRun,
+  $dnsFacadeRedirect,
   $slimDockerfile,
   $scratchDockerfile,
   $vpnRun,
@@ -373,6 +375,8 @@ Assert-Contains $installHost "libx11-6" `
   "host-native installer must install common aTrust shared-library dependencies"
 Assert-Contains $installHost "atrust-lite-host.service" `
   "host-native installer must install the runtime systemd unit"
+Assert-Contains $installHost "ExecStartPre=/usr/local/sbin/atrust-dns-facade-redirect" `
+  "host-native service must restore the DNS facade redirect before supervisor startup"
 Assert-Contains $installHost "atrust-socks-gate-sync.path" `
   "host-native installer must install the gate path unit"
 Assert-Contains $installHost "ln -sfn /dev/null /etc/systemd/system/atrust-vpn.service" `
@@ -490,10 +494,19 @@ Assert-Contains $deploy "atrust-lite-host-run.sh" `
   "deploy must install the host-native runner"
 Assert-Contains $deploy "atrust-lite-host.service.d/limits.conf" `
   "deploy must persist supervisor systemd resource limits"
+Assert-Contains $deploy "atrust-lite-host.service.d/dns-facade.conf" `
+  "deploy must persist the DNS facade startup redirect"
 Assert-Contains $deploy "atrust-lite-log-prune.timer" `
   "deploy must persist bounded runtime log retention"
 Assert-Contains $deploy "SystemMaxUse=64M" `
   "deploy must persist the journald size cap"
+
+Assert-Contains $dnsFacadeRedirect 'CHAIN="ATRUST_DNS_FACADE"' `
+  "DNS facade redirect must use a dedicated idempotent chain"
+Assert-Contains $dnsFacadeRedirect '-j DNAT --to-destination "${dns_host}:${dns_port}"' `
+  "DNS facade redirect must preserve the facade bind address on local OUTPUT"
+Assert-Contains $dnsFacadeRedirect 'iptables -t nat -I OUTPUT 1 -d "${dns_host}/32"' `
+  "DNS facade redirect must scope interception to the configured local resolver"
 
 Assert-Contains $supervisor "fn dlopen" `
   "Rust supervisor must load the aTrust SDK dynamically"
