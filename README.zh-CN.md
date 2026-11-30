@@ -210,6 +210,13 @@ curl -fsS -H "Authorization: Bearer ${token}" http://127.0.0.1:54680/status
 curl -fsS -X POST -H "Authorization: Bearer ${token}" http://127.0.0.1:54680/connect
 curl -fsS -X POST -H "Authorization: Bearer ${token}" \
   -d '{"smsCode":"123456"}' http://127.0.0.1:54680/submit-sms
+
+# 动态口令（TOTP）登录
+curl -fsS -X POST -H "Authorization: Bearer ${token}" \
+  -d '{"totp":"123456"}' http://127.0.0.1:54680/submit-totp
+
+# 只做诊断：返回服务端要求的二次认证方式
+curl -fsS -X POST -H "Authorization: Bearer ${token}" http://127.0.0.1:54680/auth-start
 ```
 
 从 Windows 触发远端本地镜像构建：
@@ -220,6 +227,34 @@ npm run build-image -- -HostName <gateway-host> -User <ssh-user> `
   -Sha256 <expected-sha256> `
   -AcceptAtrustLicense
 ```
+
+## 图形验证码网关
+
+部分租户在密码认证环节强制**点选式图形验证码**。PC SDK 完全没有验证码入口
+（`atrust_sync_login_by_pwd` 只有 user / password / flag / auth type 四个参数），
+所以 SDK 路径必然停在 `75500000`，重试多少次都一样。仓库内提供两条兜底路径：
+
+| 脚本 | 作用 |
+| --- | --- |
+| `scripts/atrust-captcha.py` | 纯 HTTP：`authConfig` → `checkCode` → `auth/psw`，无浏览器、无 Selenium，含 `fetch`/`grid`/`login` 子命令 |
+| `scripts/atrust-web-login.py` | 通过 CDP 接管已在运行的 Chromium，复用 `tid`/`tid.sig`，填表 + 点验证码 + 按需提交 TOTP |
+| `scripts/atrust-relogin.sh` | 宿主机侧自愈封装：探测 SOCKS，隧道断开时自动在容器内重跑浏览器登录 |
+
+```bash
+# 纯 HTTP：取验证码、按坐标提交
+python3 scripts/atrust-captcha.py fetch --server https://atrust.example.com --out /tmp/cap.png
+python3 scripts/atrust-captcha.py login --server https://atrust.example.com --coordinates "132,78 156,97 78,31"
+
+# 浏览器辅助：复用受托设备 cookie，完全免验证码
+ATRUST_USERNAME=user@example.com python3 scripts/atrust-web-login.py --cdp http://127.0.0.1:55555
+
+# 自愈
+ATRUST_HEALTH_TARGET=10.0.0.10:5432 bash scripts/atrust-relogin.sh --check
+```
+
+一旦存下 `tid` / `tid.sig`，后续登录可以完全跳过图形验证码。完整协议说明、错误码表，
+以及会让登录静默失败的五个顺序坑，见
+[`docs/atrust-captcha-interface.md`](docs/atrust-captcha-interface.md)。
 
 ## 故障排查
 

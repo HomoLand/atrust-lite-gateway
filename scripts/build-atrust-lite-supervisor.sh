@@ -20,7 +20,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SOURCE="${SCRIPT_DIR}/atrust-lite-supervisor.rs"
 OUTPUT=""
 RUNTIME_ROOT=""
-TARGET_LIBDIR="${ATRUST_SUPERVISOR_TARGET_LIBDIR:-x86_64-linux-gnu}"
+ATRUST_SUPERVISOR_TARGET_LIBDIR="${ATRUST_SUPERVISOR_TARGET_LIBDIR:-}"
+# Search order for runtime shared libraries. Debian/Ubuntu use multiarch
+# subdirectories; Arch/Fedora/openSUSE keep glibc directly under /usr/lib.
+RUNTIME_LIBDIRS=()
+if [[ -n "${ATRUST_SUPERVISOR_TARGET_LIBDIR}" ]]; then
+  RUNTIME_LIBDIRS=("${ATRUST_SUPERVISOR_TARGET_LIBDIR}")
+else
+  RUNTIME_LIBDIRS=(lib/x86_64-linux-gnu usr/lib/x86_64-linux-gnu lib lib64 usr/lib usr/lib64)
+fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -59,10 +67,9 @@ runtime_libc=""
 
 find_runtime_library() {
   local name="$1"
-  local candidate
-  for candidate in \
-    "${RUNTIME_ROOT}/lib/${TARGET_LIBDIR}/${name}" \
-    "${RUNTIME_ROOT}/usr/lib/${TARGET_LIBDIR}/${name}"; do
+  local libdir candidate
+  for libdir in "${RUNTIME_LIBDIRS[@]}"; do
+    candidate="${RUNTIME_ROOT}/${libdir}/${name}"
     if [[ -f "${candidate}" ]]; then
       printf '%s\n' "${candidate}"
       return 0
@@ -106,7 +113,7 @@ if [[ -n "${RUNTIME_ROOT}" ]]; then
   trap 'rm -rf "${link_dir}"' EXIT
 
   runtime_libc="$(find_runtime_library libc.so.6 || true)"
-  [[ -n "${runtime_libc}" ]] || fail "runtime libc.so.6 not found under ${RUNTIME_ROOT}"
+  [[ -n "${runtime_libc}" ]] || fail "runtime libc.so.6 not found under ${RUNTIME_ROOT} (searched: ${RUNTIME_LIBDIRS[*]})"
   link_runtime_library libc.so libc.so.6 1
   link_runtime_library libm.so libm.so.6
   link_runtime_library libdl.so libdl.so.2

@@ -151,7 +151,7 @@ if [[ "${MODE}" == "host" ]]; then
     ensure_input_reject
   fi
 
-  "$0" status
+  bash "${BASH_SOURCE[0]}" status
   exit 0
 fi
 
@@ -179,4 +179,4 @@ else
   iptables -A "${FILTER_CHAIN}" -p tcp -m tcp --dport "${PORT}" -j REJECT --reject-with tcp-reset
 fi
 
-"$0" status
+bash "${BASH_SOURCE[0]}" status

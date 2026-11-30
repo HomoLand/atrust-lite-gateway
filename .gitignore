@@ -5,3 +5,20 @@ dist/
 .env
 helper.env
 runtime.env
+
+# 上游 aTrust 安装包（体积大、含厂商许可，不入库）
+*.deb
+*.rpm
+*.AppImage
+
+# 运行时产物 / 凭据，禁止入库
+*.state.json
+*.cookies
+*.session.json
+*.png
+atrust-captcha.state.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/

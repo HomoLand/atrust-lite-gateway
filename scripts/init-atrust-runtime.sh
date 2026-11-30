@@ -231,7 +231,11 @@ copy_dep() {
 copy_elf_deps() {
   local elf="$1"
   [[ -e "${elf}" ]] || return 0
-  LD_LIBRARY_PATH="${ATRUST_BIN}:${ATRUST_LIB:-}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+  # Mirror the loader search path the supervisor uses for aTrust children
+  # (resources/bin only). Adding resources/lib here would resolve - and copy -
+  # the bundle's older Qt/OpenSSL/libstdc++ copies instead of the host ones,
+  # which later conflicts with host libraries loaded by the same process.
+  LD_LIBRARY_PATH="${ATRUST_BIN}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
     ldd "${elf}" 2>/dev/null | \
     awk '/=> \// { print $3 } /^\// { print $1 }' | \
     sort -u | \
@@ -253,9 +257,34 @@ copy_host_bin() {
   fi
 }
 
+# Merged-usr hosts (Arch, Fedora, Debian usrmerge) symlink /bin/sh -> bash and
+# the xtables multimode binaries -> xtables-multi. Copying the symlink alone
+# leaves a dangling link in the runtime root, so dereference these instead.
+copy_host_bin_follow() {
+  local bin="$1"
+  local resolved
+  resolved="$(readlink -f "${bin}" 2>/dev/null || true)"
+  if [[ -z "${resolved}" || ! -f "${resolved}" ]]; then
+    copy_host_bin "${bin}"
+    return 0
+  fi
+  install -d -m 0755 "${OUTPUT_ROOT}$(dirname "${bin}")"
+  rm -f "${OUTPUT_ROOT}${bin}"
+  install -m 0755 "${resolved}" "${OUTPUT_ROOT}${bin}"
+  copy_elf_deps "${resolved}"
+}
+
 copy_from_extract /usr/share/sangfor/aTrust/resources/bin
 if [[ -d "${ATRUST_LIB}" ]]; then
   copy_from_extract /usr/share/sangfor/aTrust/resources/lib
+fi
+
+# The bundle ships libcurl.so (linked against its own OpenSSL 1.1) while its
+# plugins ask for libcurl.so.4. Without this alias the host libcurl (OpenSSL 3)
+# is loaded into the same process, and the two OpenSSL majors trample each
+# other's structures - aTrustAgent segfaults inside libcrypto.so.1.1.
+if [[ -f "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/libcurl.so" ]]; then
+  ln -sfn libcurl.so "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/libcurl.so.4"
 fi
 
 while IFS= read -r elf; do
@@ -311,6 +340,10 @@ for bin in \
   copy_host_bin "${bin}"
 done
 
+for follow_bin in /bin/sh /usr/sbin/xtables-legacy-multi /usr/sbin/xtables-nft-multi; do
+  copy_host_bin_follow "${follow_bin}"
+done
+
 sysctl_bin="$(readlink -f /usr/sbin/sysctl 2>/dev/null || true)"
 if [[ -n "${sysctl_bin}" ]]; then
   copy_to_root "${sysctl_bin}" /usr/sbin/sysctl.real
@@ -319,9 +352,40 @@ fi
 
 copy_to_root /etc/nsswitch.conf
 copy_to_root /etc/ssl/certs
-copy_to_root /usr/lib/x86_64-linux-gnu/gconv
-copy_to_root /usr/lib/locale/C.utf8
-copy_to_root /lib64/ld-linux-x86-64.so.2
+# Arch/Fedora ship the bundle outside /etc/ssl/certs and link it in, so the
+# copied CA file becomes a dangling symlink inside the runtime root. Replace it
+# with the resolved bundle so TLS verification still works.
+if [[ -L "${OUTPUT_ROOT}/etc/ssl/certs/ca-certificates.crt" && ! -e "${OUTPUT_ROOT}/etc/ssl/certs/ca-certificates.crt" ]]; then
+  host_ca_bundle="$(readlink -f /etc/ssl/certs/ca-certificates.crt 2>/dev/null || true)"
+  if [[ -n "${host_ca_bundle}" && -f "${host_ca_bundle}" ]]; then
+    rm -f "${OUTPUT_ROOT}/etc/ssl/certs/ca-certificates.crt"
+    install -m 0644 "${host_ca_bundle}" "${OUTPUT_ROOT}/etc/ssl/certs/ca-certificates.crt"
+  fi
+fi
+for gconv_dir in /usr/lib/x86_64-linux-gnu/gconv /usr/lib64/gconv /usr/lib/gconv; do
+  if [[ -d "${gconv_dir}" ]]; then
+    copy_to_root "${gconv_dir}"
+    break
+  fi
+done
+for locale_dir in /usr/lib/x86_64-linux-gnu/locale/C.utf8 /usr/lib/locale/C.utf8 /usr/lib64/locale/C.utf8; do
+  if [[ -e "${locale_dir}" ]]; then
+    copy_to_root "${locale_dir}"
+    break
+  fi
+done
+# Host binaries disagree on the loader path baked into PT_INTERP (Arch glibc
+# tools use /usr/lib/ld-linux-x86-64.so.2, most others use /lib64/...). Copy
+# every loader path the build host provides so exec never fails with
+# "required file not found".
+for loader in \
+  /lib64/ld-linux-x86-64.so.2 \
+  /usr/lib/ld-linux-x86-64.so.2 \
+  /lib/ld-linux-x86-64.so.2 \
+  /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 \
+  /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2; do
+  copy_to_root "${loader}"
+done
 
 install -d -m 0755 \
   "${OUTPUT_ROOT}/dev" \
@@ -517,7 +581,10 @@ require_runtime_dir "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/plugi
 
 verify_runtime_deps() {
   local runtime_ld_path missing
-  runtime_ld_path="${OUTPUT_ROOT}/usr/share/sangfor/aTrust:${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin:${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/lib"
+  # Resources/lib is deliberately excluded: aTrust loads its Qt plugins from
+  # there by absolute path, and putting it on the search path makes the
+  # bundle's older libs win over the host ones the same process also needs.
+  runtime_ld_path="${OUTPUT_ROOT}/usr/share/sangfor/aTrust:${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin"
   missing="$(
     LD_LIBRARY_PATH="${runtime_ld_path}" \
       ldd \
@@ -544,8 +611,39 @@ EOF
   fi
 }
 
+verify_elf_interpreters() {
+  command -v readelf >/dev/null 2>&1 || return 0
+  local missing="" elf interp
+  while IFS= read -r elf; do
+    interp="$(readelf -l "${elf}" 2>/dev/null | sed -n 's/.*Requesting program interpreter: \(.*\)]/\1/p' | head -n 1 || true)"
+    [[ -n "${interp}" ]] || continue
+    if [[ ! -e "${OUTPUT_ROOT}${interp}" ]]; then
+      missing+="${elf#${OUTPUT_ROOT}} -> ${interp}"$'\n'
+    fi
+  done < <(
+    find \
+      "${OUTPUT_ROOT}/bin" \
+      "${OUTPUT_ROOT}/sbin" \
+      "${OUTPUT_ROOT}/usr/bin" \
+      "${OUTPUT_ROOT}/usr/sbin" \
+      "${OUTPUT_ROOT}/opt/atrust-lite" \
+      "${OUTPUT_ROOT}/usr/share/sangfor" \
+      -maxdepth 3 -type f -perm /111 2>/dev/null
+  )
+  if [[ -n "${missing}" ]]; then
+    cat >&2 <<EOF
+init-atrust-runtime: executables without a runtime ELF interpreter:
+${missing}
+Copy the missing loader into the runtime root, or build on a host whose
+glibc layout matches the target runtime.
+EOF
+    exit 1
+  fi
+}
+
 if [[ "${SKIP_DEPENDENCY_CHECK}" != "1" ]]; then
   verify_runtime_deps
+  verify_elf_interpreters
 fi
 
 echo "created local aTrust lite runtime root: ${OUTPUT_ROOT}"

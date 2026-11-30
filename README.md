@@ -247,6 +247,13 @@ curl -fsS -H "Authorization: Bearer ${token}" http://127.0.0.1:54680/status
 curl -fsS -X POST -H "Authorization: Bearer ${token}" http://127.0.0.1:54680/connect
 curl -fsS -X POST -H "Authorization: Bearer ${token}" \
   -d '{"smsCode":"123456"}' http://127.0.0.1:54680/submit-sms
+
+# TOTP token login
+curl -fsS -X POST -H "Authorization: Bearer ${token}" \
+  -d '{"totp":"123456"}' http://127.0.0.1:54680/submit-totp
+
+# diagnostic only: reports which second factor the server wants
+curl -fsS -X POST -H "Authorization: Bearer ${token}" http://127.0.0.1:54680/auth-start
 ```
 
 Remote image build from Windows:
@@ -257,6 +264,36 @@ npm run build-image -- -HostName <gateway-host> -User <ssh-user> `
   -Sha256 <expected-sha256> `
   -AcceptAtrustLicense
 ```
+
+## Captcha-Protected Gateways
+
+Some tenants force a **point-select image captcha** in the password step. The PC
+SDK exposes no captcha entry point at all (`atrust_sync_login_by_pwd` only takes
+user / password / flag / auth type), so the SDK path always ends in
+`75500000` and no amount of retrying helps. Two browser-free / browser-assisted
+fallbacks are included:
+
+| Script | What it does |
+| --- | --- |
+| `scripts/atrust-captcha.py` | Pure-HTTP client: `authConfig` → `checkCode` → `auth/psw`. `fetch`/`grid`/`login` subcommands, no browser, no Selenium. |
+| `scripts/atrust-web-login.py` | Attaches to an already-running Chromium over CDP, reuses `tid`/`tid.sig`, fills the form, clicks the captcha, submits TOTP when asked. |
+| `scripts/atrust-relogin.sh` | Host-side self-healing wrapper: probes SOCKS, and re-runs the web login inside the container when the tunnel is down. |
+
+```bash
+# pure HTTP: grab a captcha, read the coordinates, submit
+python3 scripts/atrust-captcha.py fetch --server https://atrust.example.com --out /tmp/cap.png
+python3 scripts/atrust-captcha.py login --server https://atrust.example.com --coordinates "132,78 156,97 78,31"
+
+# browser-assisted: reuse a trusted-device cookie, no captcha at all
+ATRUST_USERNAME=user@example.com python3 scripts/atrust-web-login.py --cdp http://127.0.0.1:55555
+
+# self-healing
+ATRUST_HEALTH_TARGET=10.0.0.10:5432 bash scripts/atrust-relogin.sh --check
+```
+
+Once `tid` / `tid.sig` are saved, subsequent logins skip the captcha entirely.
+Full protocol notes, error-code table, and the five ordering pitfalls that make
+the form silently fail are in [`docs/atrust-captcha-interface.md`](docs/atrust-captcha-interface.md).
 
 ## Troubleshooting
 

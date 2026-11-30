@@ -52,6 +52,8 @@ type AtrustLoginPwd = unsafe extern "C" fn(
 ) -> c_int;
 type AtrustFetchSms = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
 type AtrustLoginSms = unsafe extern "C" fn(*const c_char, *mut c_int, *mut *mut c_void) -> c_int;
+type AtrustLoginTotp = unsafe extern "C" fn(*const c_char, *mut c_int, *mut *mut c_void) -> c_int;
+type AtrustLoginGeneric = unsafe extern "C" fn(*const c_char, *mut c_int, *mut *mut c_void) -> c_int;
 type AtrustLogout = unsafe extern "C" fn() -> c_int;
 type TlsClientMethod = unsafe extern "C" fn() -> *const c_void;
 type SslCtxNew = unsafe extern "C" fn(*const c_void) -> *mut c_void;
@@ -366,6 +368,8 @@ struct Sdk {
     login_pwd: AtrustLoginPwd,
     fetch_sms: AtrustFetchSms,
     login_sms: AtrustLoginSms,
+    login_totp: AtrustLoginTotp,
+    login_generic: AtrustLoginGeneric,
     logout: AtrustLogout,
 }
 
@@ -388,6 +392,8 @@ impl Sdk {
             login_pwd: load_symbol(handle, "atrust_sync_login_by_pwd")?,
             fetch_sms: load_symbol(handle, "atrust_sync_fetch_sms")?,
             login_sms: load_symbol(handle, "atrust_sync_login_by_sms")?,
+            login_totp: load_symbol(handle, "atrust_sync_login_by_totp")?,
+            login_generic: load_symbol(handle, "atrust_sync_login")?,
             logout: load_symbol(handle, "atrust_sync_logout")?,
         })
     }
@@ -1315,6 +1321,106 @@ impl Supervisor {
         )
     }
 
+    // TOTP (dynamic token) login. The SDK entry point is
+    // atrust_sync_login_by_totp(code, &next_auth, &data); it reuses the auth
+    // context created by the SDK initialisation plus the account state the
+    // core agent already holds, so no password is involved.
+    // First leg of the aTrust auth chain: submit the account and let the
+    // server answer which second factor it wants (nextAuth 2 = SMS,
+    // 3 = TOTP, ...). Without this the follow-up LoginByXxx calls fail with
+    // sdkCode 10011 ("auth chain is incomplete").
+    fn auth_start_json(&mut self) -> String {
+        if self.cfg.server.is_empty() {
+            return failed_json("aTrust server is not configured", "missing-server", 0);
+        }
+        if self.cfg.username.is_empty() {
+            return failed_json("aTrust username is not configured", "missing-username", 0);
+        }
+        if self.ensure_core_started() == "failed" {
+            return failed_json("aTrust core failed to start", "core-start-failed", 0);
+        }
+        if self.sdk_mut().is_err() {
+            return failed_json("aTrust SDK load failed", "sdk-load-failed", 0);
+        }
+        self.wait_for_core_ready();
+        let user_c = match CString::new(self.cfg.username.as_str()) {
+            Ok(value) => value,
+            Err(_) => return failed_json("aTrust username is not valid", "invalid-username", 0),
+        };
+        let mut next_auth: c_int = 0;
+        let mut data: *mut c_void = ptr::null_mut();
+        let sdk_code = match self.sdk_mut() {
+            Ok(sdk) => unsafe { (sdk.login_generic)(user_c.as_ptr(), &mut next_auth, &mut data) },
+            Err(_) => return failed_json("aTrust SDK load failed", "sdk-load-failed", 0),
+        };
+        self.sdk_free(data);
+        format!(
+            "{{\"status\":\"auth_started\",\"sdkCode\":{},\"nextAuth\":{}}}",
+            sdk_code, next_auth
+        )
+    }
+
+    fn submit_totp_json(&mut self, code: &str) -> String {
+        if self.cfg.server.is_empty() {
+            return failed_json("aTrust server is not configured", "missing-server", 0);
+        }
+        if code.len() < 4 || code.len() > 8 || !code.chars().all(|ch| ch.is_ascii_digit()) {
+            return failed_json("TOTP code must be 4 to 8 digits", "invalid-totp-code", 0);
+        }
+        let current = self.sdk_status();
+        if current.connected {
+            let _ = self.ensure_socks_proxy();
+            self.signal_connected_hook();
+            return self.status_json(&current);
+        }
+        if self.ensure_core_started() == "failed" {
+            return failed_json("aTrust core failed to start", "core-start-failed", 0);
+        }
+        if self.sdk_mut().is_err() {
+            return failed_json("aTrust SDK load failed", "sdk-load-failed", 0);
+        }
+        self.wait_for_core_ready();
+        let code_c = match CString::new(code) {
+            Ok(value) => value,
+            Err(_) => return failed_json("TOTP code must be 4 to 8 digits", "invalid-totp-code", 0),
+        };
+        let mut next_auth: c_int = 0;
+        let mut data: *mut c_void = ptr::null_mut();
+        let sdk_code = match self.sdk_mut() {
+            Ok(sdk) => unsafe { (sdk.login_totp)(code_c.as_ptr(), &mut next_auth, &mut data) },
+            Err(_) => return failed_json("aTrust SDK load failed", "sdk-load-failed", 0),
+        };
+        self.sdk_free(data);
+        if sdk_code == 0 {
+            let xtunnel = self.ensure_xtunnel_started();
+            let connected = self.wait_for_connected();
+            if connected.connected {
+                let socks = self.ensure_socks_proxy();
+                if let Err(err) = self.refresh_socks_gate() {
+                    eprintln!("data-plane health failed immediately after TOTP login: {}", err);
+                }
+                self.signal_connected_hook();
+                return format!(
+                    "{{\"status\":\"connected\",\"message\":\"aTrust connected\",\"sdkCode\":{},\
+                     \"connected\":true,\"userStatus\":{},\"tunnelStatus\":{},\
+                     \"xtunnel\":{{\"status\":\"{}\"}},\"socks\":{{\"status\":\"{}\"}},\
+                     \"auth\":{{\"source\":\"totp\"}}}}",
+                    connected.sdk_code, connected.user_status, connected.tunnel_status, xtunnel, socks
+                );
+            }
+            return format!(
+                "{{\"status\":\"failed\",\"message\":\"aTrust TOTP login succeeded but tunnel did not connect\",\
+                 \"connected\":false,\"userStatus\":{},\"tunnelStatus\":{},\"xtunnel\":{{\"status\":\"{}\"}}}}",
+                connected.user_status, connected.tunnel_status, xtunnel
+            );
+        }
+        format!(
+            "{{\"status\":\"failed\",\"message\":\"aTrust TOTP login failed\",\
+             \"error\":\"totp-login-failed\",\"sdkCode\":{},\"nextAuth\":{}}}",
+            sdk_code, next_auth
+        )
+    }
+
     fn submit_sms_json(&mut self, code: &str) -> String {
         if self.cfg.server.is_empty() {
             return failed_json("aTrust server is not configured", "missing-server", 0);
@@ -2208,6 +2314,12 @@ impl Supervisor {
                 self.status_json(&status)
             }
             ("POST", "/connect") => self.connect_json(),
+            ("POST", "/auth-start") => self.auth_start_json(),
+            ("POST", "/submit-totp") => {
+                let body = request_body(&request);
+                let code = extract_sms_code(body);
+                self.submit_totp_json(&code)
+            }
             ("POST", "/submit-sms") => {
                 let body = request_body(&request);
                 let code = extract_sms_code(body);
@@ -3062,7 +3174,7 @@ fn request_body(request: &[u8]) -> &str {
 }
 
 fn extract_sms_code(body: &str) -> String {
-    for field in ["smsCode", "code"] {
+    for field in ["smsCode", "totp", "code"] {
         let Some(pos) = body.find(field) else {
             continue;
         };
