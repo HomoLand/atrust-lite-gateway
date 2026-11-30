@@ -95,6 +95,11 @@ bash scripts/fetch-atrust-deb.sh --version 2.5.16.20 \
 包元数据、文件构成和完整的 `atrust_*` 符号表：
 [`docs/upstream/atrust-2.5.16.20-linux-amd64.md`](docs/upstream/atrust-2.5.16.20-linux-amd64.md)。
 
+用这个包构建的运行时镜像已发布为 `yimiaoxiehou/atrust-lite-gateway:2.5.16.20`
+（linux/amd64，压缩后 107 MB，`scratch` 基础镜像）。镜像里含裁剪过的厂商二进制，
+所以拉取它等于接受深信服的许可条款，而不是本项目的；git 树本身仍然不分发任何
+aTrust 二进制。
+
 ## 包校验
 
 如果传入本地 `--atrust-deb`，doctor 会检查文件是否存在、可选的 `--sha256`

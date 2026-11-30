@@ -100,6 +100,12 @@ bash scripts/fetch-atrust-deb.sh --version 2.5.16.20 \
 Package facts, file inventory, and the full `atrust_*` symbol table:
 [`docs/upstream/atrust-2.5.16.20-linux-amd64.md`](docs/upstream/atrust-2.5.16.20-linux-amd64.md).
 
+A runtime image built from exactly this package is published as
+`yimiaoxiehou/atrust-lite-gateway:2.5.16.20` (linux/amd64, 107 MB compressed,
+`scratch` base). It contains the pruned vendor payload, so pulling it means
+accepting Sangfor's licence terms rather than this project's; the git tree
+itself still ships no aTrust binaries.
+
 ## Package Validation
 
 For a local `--atrust-deb`, the doctor checks that the file exists, optionally

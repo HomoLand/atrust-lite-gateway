@@ -83,6 +83,47 @@ docker run -d --name atrust-autologin --restart unless-stopped \
 `-v /srv/atrust-autologin/root:/root` 是关键：容器可写层重建会丢，但
 `/root/.atrust-data/` 和 `/root/.aTrust/` 落在宿主上就不会丢。
 
+### 4.3b 已发布的镜像（可选）
+
+上面那步用的是上游的 `kenvix/docker-atrust-autologin`（带 VNC/浏览器，方便过验证码）。
+如果要的是**只有 SDK 的瘦运行时**，本仓库构建的镜像已发布：
+
+```bash
+docker pull yimiaoxiehou/atrust-lite-gateway:2.5.16.20
+# 或 :latest
+```
+
+| 项 | 值 |
+| --- | --- |
+| 镜像 | `yimiaoxiehou/atrust-lite-gateway:2.5.16.20` / `:latest` |
+| 平台 | `linux/amd64` |
+| 压缩体积 / 解压体积 | 107 MB / 400 MB |
+| 基础镜像 | `scratch`（无 shell、无 python、无浏览器） |
+| digest | `sha256:2328696a1befc01fffb34cc246dc286ba5b7e33cddfacde43efe4ccb8d658755` |
+| 内容 | 裁过的 runtime root + `atrust-lite-supervisor`，GUI 资源 `resources/app`、`resources/shell` 已剔除 |
+
+```bash
+docker run -d --name atrust-lite --restart unless-stopped \
+  --device /dev/net/tun --cap-add NET_ADMIN \
+  --env-file /etc/atrust-vpn/runtime.env \
+  -p 1080:1080 \
+  yimiaoxiehou/atrust-lite-gateway:2.5.16.20
+```
+
+⚠️ 该镜像**内含深信服 aTrust 的专有二进制**，仓库本身（git）不分发它们，镜像只是
+把本地 `.deb` 的裁剪结果打进去。下载/使用前请确认你的授权范围。这个瘦镜像**没有浏览器**，
+所以遇到强制图形验证码时仍然要靠 4.3/4.4 的 `atrust-autologin` 容器过一次。
+
+构建方式（本地，需要 `.deb`）：
+
+```bash
+bash scripts/build-runtime-image.sh \
+  --atrust-deb ./aTrustInstaller_amd64.deb \
+  --sha256 f5fb4939ef1423252d3451e9eee7c500970e114ac65bd94288b78feaaf1de0d9 \
+  --accept-upstream-license \
+  --tag yimiaoxiehou/atrust-lite-gateway:2.5.16.20
+```
+
 ### 4.4 首次登录
 
 首次这台设备会被判为新设备，必须过一次图形验证码。两种方式：
