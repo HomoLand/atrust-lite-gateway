@@ -1,0 +1,119 @@
+{
+  "schema": "atrust-lite/upstream-package@1",
+  "generated_from": "https://atrustcdn.sangfor.com/standard/linux/2.5.16.20/ubuntu/amd64/aTrustInstaller_amd64.deb",
+  "verified_at": "2026-11-30",
+  "distribution": {
+    "vendor": "Sangfor Technologies",
+    "channel": "atrustcdn.sangfor.com/standard",
+    "platform": "linux/ubuntu/amd64"
+  },
+  "artifact": {
+    "filename": "aTrustInstaller_amd64.deb",
+    "url": "https://atrustcdn.sangfor.com/standard/linux/2.5.16.20/ubuntu/amd64/aTrustInstaller_amd64.deb",
+    "size_bytes": 144354734,
+    "sha256": "f5fb4939ef1423252d3451e9eee7c500970e114ac65bd94288b78feaaf1de0d9",
+    "etag": "\"ltFxJa_6vlJY5NK37hd-MrYhjKIE\"",
+    "last_modified": "Mon, 25 Aug 2025 09:17:37 GMT",
+    "content_type": "application/x-debian-package",
+    "ar_members": ["debian-binary", "control.tar.gz", "data.tar.xz"]
+  },
+  "control": {
+    "Package": "cn.com.sangfor.atrust",
+    "Version": "2.5.16.20",
+    "Architecture": "amd64",
+    "Maintainer": "Sangfor Technologies",
+    "Section": "net",
+    "Priority": "optional",
+    "Installed-Size": 200000,
+    "Homepage": "http://www.sangfor.com.cn",
+    "Depends": null,
+    "Note": "The browser will be forcibly closed during installation."
+  },
+  "contents": {
+    "entries_total": 6256,
+    "top_level": {
+      "usr/share/sangfor": 6224,
+      "opt/apps/cn.com.sangfor.atrust": 14,
+      "usr/lib/systemd": 8,
+      "usr/share/applications": 2,
+      "usr/share/pixmaps": 2
+    },
+    "resources_layout": {
+      "aTrust/resources/app": 6006,
+      "aTrust/resources/bin": 76,
+      "aTrust/resources/lib": 36,
+      "aTrust/resources/shell": 10
+    },
+    "largest_files": [
+      { "path": "usr/share/sangfor/aTrust/aTrustTray", "bytes": 129796744 },
+      { "path": "usr/share/sangfor/aTrust/resources/bin/aTrustXtunnel-64", "bytes": 26026920 },
+      { "path": "usr/share/sangfor/aTrust/resources/lib/libicudata.so.55", "bytes": 25916520 },
+      { "path": "usr/share/sangfor/aTrust/resources/bin/plugins/aTrustCore/libUemPlugin.so", "bytes": 21703616 },
+      { "path": "usr/share/sangfor/aTrust/resources/bin/plugins/aTrustCore/libaTrustCore.so", "bytes": 18962736 },
+      { "path": "usr/share/sangfor/aTrust/resources/app/static/assets.zip", "bytes": 12934316 }
+    ]
+  },
+  "sdk": {
+    "library": "usr/share/sangfor/aTrust/resources/bin/libaTrustSDK.so",
+    "size_bytes": 1645912,
+    "exported_text_symbols": 155,
+    "c_api": [
+      "atrust_initial",
+      "atrust_uninitial",
+      "atrust_sync_query_status",
+      "atrust_sync_login",
+      "atrust_sync_login_by_pwd",
+      "atrust_sync_login_by_sms",
+      "atrust_sync_login_by_totp",
+      "atrust_sync_login_by_radius",
+      "atrust_sync_fetch_sms",
+      "atrust_sync_logout",
+      "atrust_common_http_request",
+      "atrust_error_string",
+      "atrust_get_app_version",
+      "atrust_get_cssdk_version",
+      "atrust_get_target_modules_version",
+      "atrust_regist_listener",
+      "atrust_clear_listener",
+      "atrust_start_tray",
+      "atrust_exit_tray",
+      "atrust_start_diagnosis",
+      "atrust_collect_log",
+      "atrust_check_update",
+      "atrust_start_update",
+      "atrust_auto_update",
+      "atrust_skip_update",
+      "atrust_get_update_status",
+      "atrust_free"
+    ],
+    "captcha_entry_point": null,
+    "toolchain": {
+      "compiler": "GCC: (Ubuntu 7.3.0-16ubuntu3) 7.3.0",
+      "max_glibcxx": "GLIBCXX_3.4.22",
+      "min_glibc": "see `strings libaTrustSDK.so | grep GLIBC_`"
+    }
+  },
+  "plugins": ["aTrustCore"],
+  "systemd_units": {
+    "system": ["aTrustDaemon.service", "aTrustShell.service", "aTrustTray@.service"],
+    "user": ["aTrustShell.service", "aTrustTray.service"]
+  },
+  "bundled_runtime_libs": {
+    "libxcb.so.1": "usr/share/sangfor/aTrust/resources/lib/libxcb.so.1",
+    "note": "Qt/ICU/xcb are vendored under resources/lib. Putting that directory on LD_LIBRARY_PATH makes aTrustAgent resolve libxcb from the vendored copy; see docs/design.md."
+  },
+  "frontend": {
+    "path": "usr/share/sangfor/aTrust/resources/app/web/old/jssdk",
+    "files": 54,
+    "used_for": "docs/atrust-captcha-interface.md — captcha + auth HTTP flow was recovered from these files"
+  },
+  "packaging_scripts": {
+    "preinst": 10897,
+    "postinst": 22545,
+    "postrm": 3586,
+    "prerm": 7058,
+    "create_dir": 9154,
+    "environment_check": 580,
+    "note": "preinst/environment_check kill running Firefox before install (`Note:` in control)."
+  }
+}

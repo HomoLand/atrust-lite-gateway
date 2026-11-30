@@ -1,10 +1,16 @@
-# aTrust Lite Gateway
+# aTrust Lite Gateway — Kingdee Edition
 
 > 中文版: [README.zh-CN.md](README.zh-CN.md)
 
 Minimal SDK-only Sangfor aTrust runtime. A Rust supervisor wraps the aTrust SDK
 login flow, starts Core/Xtunnel on demand, and exposes an embedded SOCKS5
 listener only after the VPN tunnel is connected.
+
+> **Kingdee Edition.** This tree is tuned for one specific tenant: the Kingdee
+> aTrust portal, which forces a point-select image captcha during password
+> authentication. Defaults live in [`profiles/kingdee.env`](profiles/kingdee.env)
+> and the runbook in [`docs/kingdee.md`](docs/kingdee.md). Everything generic is
+> unchanged — ignore those two files and it behaves like the upstream project.
 
 This repository does not redistribute Sangfor aTrust binaries, SDK libraries,
 licenses, credentials, or prebuilt images containing them. Both supported setup
@@ -13,20 +19,27 @@ paths initialize the aTrust runtime locally from a user-provided official
 
 ## Included
 
-- `scripts/atrust-lite-supervisor.rs`: Rust supervisor, helper API, SMS flow,
-  aTrust Core/Xtunnel lifecycle, stale-session watchdog, optional in-tunnel
-  keepalive, and embedded SOCKS5.
+- `scripts/atrust-lite-supervisor.rs`: Rust supervisor, helper API, SMS/TOTP
+  flow, aTrust Core/Xtunnel lifecycle, stale-session watchdog, optional
+  in-tunnel keepalive, and embedded SOCKS5.
 - `scripts/init-atrust-runtime.sh`: local-only initializer that extracts a
   licensed upstream aTrust `.deb` into a minimal runtime root.
+- `scripts/fetch-atrust-deb.sh`: downloads a pinned upstream `.deb` and verifies
+  its size and SHA-256 against a built-in catalogue.
 - `scripts/build-runtime-image.sh`: local Docker image build wrapper.
 - `scripts/install-host-native.sh`: host-native installer without Docker.
 - `scripts/Dockerfile.scratch` and `scripts/Dockerfile.slim`: optional image
   recipes that consume a locally generated `atrust-lite-root/`.
 - `scripts/atrust-vpn-run.sh`: optional Docker runtime launcher.
 - `scripts/atrust-socks-gate-sync.sh`: host-side fail-closed SOCKS gate.
+- `scripts/atrust-captcha.py`, `scripts/atrust-web-login.py`,
+  `scripts/atrust-relogin.sh`: captcha-aware login paths (see
+  [Captcha-Protected Gateways](#captcha-protected-gateways)).
 - `scripts/*-atrust-lite*.ps1`: Windows-side deploy, connect, SMS,
   disconnect, image-build, and live-check commands.
 - `docs/design.md`: implementation notes and verification rules.
+- `docs/upstream/`: verified facts about the pinned upstream package — size,
+  SHA-256, control fields, file inventory, and the SDK symbol table.
 
 Stable data path:
 
@@ -67,8 +80,25 @@ sudo bash scripts/doctor-atrust-lite.sh \
   --sha256 <expected-sha256>
 ```
 
-The URL is intentionally user-supplied. This project does not hard-code a
-Sangfor download URL or mirror aTrust packages.
+The build and install flows take the URL from the operator; they never reach out
+on their own. The Kingdee Edition additionally pins one verified package in a
+catalogue (`scripts/fetch-atrust-deb.sh --list`) together with its recorded
+size, SHA-256 and CDN metadata in `docs/upstream/`, so the exact bytes this tree
+was developed against can be reproduced. Using that catalogue is optional.
+
+## Pinned Upstream Package
+
+| Version | Platform | Size | SHA-256 |
+| --- | --- | --- | --- |
+| `2.5.16.20` | linux/ubuntu/amd64 | 144,354,734 B | `f5fb4939ef1423252d3451e9eee7c500970e114ac65bd94288b78feaaf1de0d9` |
+
+```bash
+bash scripts/fetch-atrust-deb.sh --version 2.5.16.20 \
+  --accept-upstream-license --out ./aTrustInstaller_amd64.deb
+```
+
+Package facts, file inventory, and the full `atrust_*` symbol table:
+[`docs/upstream/atrust-2.5.16.20-linux-amd64.md`](docs/upstream/atrust-2.5.16.20-linux-amd64.md).
 
 ## Package Validation
 

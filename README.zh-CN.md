@@ -1,4 +1,4 @@
-# aTrust Lite Gateway
+# aTrust Lite Gateway —— 金蝶专用版
 
 > English version: [README.md](README.md)
 
@@ -6,26 +6,38 @@ aTrust Lite Gateway 是一个 SDK-only 的深信服 aTrust 最小运行时。它
 supervisor 包住 aTrust SDK 登录流程，按需启动 Core/Xtunnel，并且只在 VPN
 隧道连接成功后开放内置 SOCKS5 入口。
 
+> **金蝶专用版。** 这棵树针对一个具体租户调过：金蝶 aTrust 门户在密码认证环节
+> 强制点选式图形验证码。默认值在 [`profiles/kingdee.env`](profiles/kingdee.env)，
+> 运维手册在 [`docs/kingdee.md`](docs/kingdee.md)。通用能力完全不变——把这两个
+> 文件当不存在，就是原来的通用项目。
+
 本仓库不分发深信服 aTrust 二进制、SDK library、许可证、凭据，或包含这些内容
 的预构建镜像。两条安装路径都会在用户本地从官方 `.deb` 文件或 HTTPS 下载地址
 初始化 runtime。
 
 ## 包含内容
 
-- `scripts/atrust-lite-supervisor.rs`：Rust supervisor、helper API、短信流程、
-  aTrust Core/Xtunnel 生命周期管理、stale-session watchdog、可选隧道内
+- `scripts/atrust-lite-supervisor.rs`：Rust supervisor、helper API、短信/动态口令
+  流程、aTrust Core/Xtunnel 生命周期管理、stale-session watchdog、可选隧道内
   keepalive 和内置 SOCKS5。
 - `scripts/init-atrust-runtime.sh`：本地初始化器，从已授权的上游 aTrust `.deb`
   提取最小 runtime root。
+- `scripts/fetch-atrust-deb.sh`：按内置目录下载锁定的上游 `.deb`，并校验字节数和
+  SHA-256。
 - `scripts/build-runtime-image.sh`：本地 Docker 镜像构建入口。
 - `scripts/install-host-native.sh`：无 Docker 的本机安装入口。
 - `scripts/Dockerfile.scratch` 和 `scripts/Dockerfile.slim`：可选镜像配方，
   只消费本地生成的 `atrust-lite-root/`。
 - `scripts/atrust-vpn-run.sh`：可选 Docker runtime 启动器。
 - `scripts/atrust-socks-gate-sync.sh`：host 侧 fail-closed SOCKS gate。
+- `scripts/atrust-captcha.py`、`scripts/atrust-web-login.py`、
+  `scripts/atrust-relogin.sh`：带图形验证码的登录路径，见
+  [图形验证码网关](#图形验证码网关)。
 - `scripts/*-atrust-lite*.ps1`：Windows 侧部署、连接、短信、断开、镜像构建和
   live check 命令。
 - `docs/design.md`：实现说明和验证规则。
+- `docs/upstream/`：锁定上游包的事实清单——体积、SHA-256、control 字段、
+  文件构成和 SDK 符号表。
 
 稳定数据路径：
 
@@ -64,7 +76,24 @@ sudo bash scripts/doctor-atrust-lite.sh \
   --sha256 <expected-sha256>
 ```
 
-URL 由用户本地传入。本项目不会硬编码深信服下载地址，也不会镜像 aTrust 包。
+构建和安装流程的 URL 始终由操作者传入，项目自己不会去访问网络。金蝶专用版另外
+维护了一份锁定包目录（`scripts/fetch-atrust-deb.sh --list`），并在 `docs/upstream/`
+里记录了该包的字节数、SHA-256 和 CDN 元信息，便于复现"这棵树是对着哪个包调出来的"。
+用不用这份目录是可选的。
+
+## 锁定的上游包
+
+| 版本 | 平台 | 大小 | SHA-256 |
+| --- | --- | --- | --- |
+| `2.5.16.20` | linux/ubuntu/amd64 | 144,354,734 B | `f5fb4939ef1423252d3451e9eee7c500970e114ac65bd94288b78feaaf1de0d9` |
+
+```bash
+bash scripts/fetch-atrust-deb.sh --version 2.5.16.20 \
+  --accept-upstream-license --out ./aTrustInstaller_amd64.deb
+```
+
+包元数据、文件构成和完整的 `atrust_*` 符号表：
+[`docs/upstream/atrust-2.5.16.20-linux-amd64.md`](docs/upstream/atrust-2.5.16.20-linux-amd64.md)。
 
 ## 包校验
 
