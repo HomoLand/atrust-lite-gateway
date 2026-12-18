@@ -107,7 +107,15 @@ if [[ -n "${RUNTIME_ROOT}" ]]; then
 
   runtime_libc="$(find_runtime_library libc.so.6 || true)"
   [[ -n "${runtime_libc}" ]] || fail "runtime libc.so.6 not found under ${RUNTIME_ROOT}"
-  link_runtime_library libc.so libc.so.6 1
+  runtime_ld="$(find_runtime_library ld-linux-x86-64.so.2 || true)"
+  if [[ -z "${runtime_ld}" && -f "${RUNTIME_ROOT}/lib64/ld-linux-x86-64.so.2" ]]; then
+    runtime_ld="${RUNTIME_ROOT}/lib64/ld-linux-x86-64.so.2"
+  fi
+  if [[ -n "${runtime_ld}" ]]; then
+    printf 'GROUP ( "%s" AS_NEEDED ( "%s" ) )\n' "${runtime_libc}" "${runtime_ld}" >"${link_dir}/libc.so"
+  else
+    link_runtime_library libc.so libc.so.6 1
+  fi
   link_runtime_library libm.so libm.so.6
   link_runtime_library libdl.so libdl.so.2
   link_runtime_library libpthread.so libpthread.so.0

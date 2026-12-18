@@ -48,6 +48,7 @@ $deploy = Read-RepoText "scripts\deploy-atrust-lite.ps1"
 $doctor = Read-RepoText "scripts\doctor-atrust-lite.sh"
 $buildImagePs = Read-RepoText "scripts\build-atrust-lite-image.ps1"
 $buildImageSh = Read-RepoText "scripts\build-runtime-image.sh"
+$buildOci = Read-RepoText "scripts\build-oci-tar.sh"
 $buildSupervisor = Read-RepoText "scripts\build-atrust-lite-supervisor.sh"
 $logPrune = Read-RepoText "scripts\atrust-lite-log-prune.sh"
 $initRuntime = Read-RepoText "scripts\init-atrust-runtime.sh"
@@ -76,6 +77,7 @@ $publicText = @(
   $doctor,
   $buildImagePs,
   $buildImageSh,
+  $buildOci,
   $buildSupervisor,
   $logPrune,
   $initRuntime,
@@ -613,5 +615,45 @@ Assert-Contains $submitSms "embedded SOCKS listener" `
   "SMS submit script must verify embedded SOCKS after connection"
 Assert-NotContains $connectLite "ATRUST_TEST_PAGE_URLS" `
   "single-entry connect script must not expose page-probe toggles"
+
+Assert-Contains (Read-RepoText '.gitignore') 'dist/' 'private OCI archives must be ignored'
+foreach ($needle in @('copy_xtables_plugins', '/usr/lib/x86_64-linux-gnu/xtables', '/usr/lib/xtables', 'copy_non_glibc_deps')) {
+  Assert-Contains $initRuntime $needle "initializer must stage xtables dependencies: $needle"
+}
+foreach ($needle in @('--from-root', '--atrust-deb', '--atrust-url', '--sha256', '--accept-upstream-license',
+  'copy_xtables_plugins', 'build-atrust-lite-supervisor.sh', 'copy_non_glibc_deps', 'libxt_mark.so',
+  'chroot "$root" "$loader"', 'libaTrustSDK.so', 'libaTrustCore.so', 'aTrustAgent', 'aTrustXtunnel-64',
+  'oci-layout', 'index.json', 'blobs/sha256', 'diff_ids', 'Entrypoint', 'WorkingDir', 'StopSignal', 'Volumes',
+  'ATRUST_AUTO_DETECT_IPTABLES=1', 'ATRUST_SOCKS_GATE_SELF_MANAGE=1', 'ATRUST_HELPER_REQUIRE_TOKEN=1')) {
+  Assert-Contains $buildOci $needle "OCI build invariant missing: $needle"
+}
+Assert-Before $buildOci 'rm -rf "$root/root"' 'tar --numeric-owner' 'scrub runtime state before packing'
+Assert-NotContains $buildOci 'docker build' 'OCI layout must not require Docker'
+Assert-Before $supervisor 'let cfg = Config::load();' 'configure_runtime_from_env(&cfg)' 'load startup config before network initialization'
+Assert-Before $supervisor 'configure_runtime_from_env(&cfg)' 'Supervisor::new(cfg)' 'pass the initialized config into the supervisor'
+Assert-Before $supervisor 'DnsFacade::start(&self.cfg)' 'install_dns_redirect(ip,' 'bind DNS before installing DNAT'
+Assert-Before ($supervisor -replace '\s+', ' ') '!running.load(Ordering::SeqCst) || (!peer_is_loopback && !SOCKS_GATE_OPEN.load(Ordering::SeqCst))' 'match connect_target(' 'recheck the gate before SOCKS CONNECT'
+Assert-NotContains $supervisor 'Command::new(&self.cfg.health_dns_query_bin)' 'DNS health must not invoke an external probe'
+foreach ($needle in @('ATRUST_HELPER_REQUIRE_TOKEN', 'ATRUST_DNS_FACADE_DOMAINS', 'ATRUST_DNS_FACADE_MAX_WORKERS',
+  'ATRUST_DNS_FACADE_SELF_REDIRECT', 'query_dns_udp', 'ATRUST_SOCKS_GATE_SELF_MANAGE', 'SOCKS_GATE_OPEN',
+  'set_socks_gate(false)', 'socksGate', 'dnsFacade', 'ATRUST_XTUNNEL_GOMEMLIMIT', 'ATRUST_XTUNNEL_GOGC', 'SIGKILL')) {
+  Assert-Contains $supervisor $needle "supervisor invariant missing: $needle"
+}
+foreach ($script in @($connectLite, $liveCheck, $requestSms, $submitSms, $disconnect)) {
+  Assert-Contains $script '[string]$PveHost' 'operator scripts must accept PveHost'
+  Assert-Contains $script '[string]$Ctid' 'operator scripts must accept Ctid'
+  Assert-NotContains $script 'urllib.request' 'HTTP requests belong in the shared prelude'
+}
+foreach ($script in @($liveCheck, $requestSms, $submitSms, $disconnect)) {
+  Assert-Contains $script 'atrust_helper_request GET /status' 'use the shared status request'
+}
+foreach ($needle in @('ATRUST_LITE_PVE_HOST', 'ATRUST_LITE_PVE_CTID', 'pve-oci', 'pct exec "${pve_ctid}" -- /bin/sh -lc "$1"',
+  'rss_kib=%s mem_current_kib=%s pids_current=%s', 'atrust_helper_request()')) {
+  Assert-Contains $opsCommon $needle "PVE prelude invariant missing: $needle"
+}
+foreach ($doc in @($readme, $design)) {
+  Assert-Contains $doc 'build-oci-tar.sh' 'document OCI packaging'
+  Assert-Contains $doc 'ATRUST_DNS_FACADE_DOMAINS' 'document opt-in embedded DNS'
+}
 
 Write-Host "aTrust lite runtime invariants passed"

@@ -5,38 +5,12 @@ param(
   [switch]$RequestSms,
   [ValidatePattern("^[0-9]{4,8}$")]
   [string]$SmsCode = "",
-  [switch]$Disconnect
+  [switch]$Disconnect,
+  [string]$PveHost = "",
+  [string]$Ctid = ""
 )
 
 $ErrorActionPreference = "Stop"
-
-function First-NonEmpty {
-  param([string[]]$Values)
-  foreach ($value in $Values) {
-    if (-not [string]::IsNullOrWhiteSpace($value)) {
-      return $value
-    }
-  }
-  return ""
-}
-
-if ([string]::IsNullOrWhiteSpace($HostName)) {
-  $HostName = First-NonEmpty @($env:ATRUST_LITE_HOST)
-}
-if ([string]::IsNullOrWhiteSpace($HostName)) {
-  throw "HostName is required. Pass -HostName or set ATRUST_LITE_HOST."
-}
-if ([string]::IsNullOrWhiteSpace($User)) {
-  $User = First-NonEmpty @($env:ATRUST_LITE_SSH_USER)
-}
-if ([string]::IsNullOrWhiteSpace($User)) {
-  $User = "root"
-}
-
-if ([string]::IsNullOrWhiteSpace($IdentityFile)) {
-  $IdentityFile = First-NonEmpty @($env:ATRUST_LITE_SSH_IDENTITY)
-}
-
 $selected = 0
 if ($RequestSms) { $selected++ }
 if (-not [string]::IsNullOrWhiteSpace($SmsCode)) { $selected++ }
@@ -45,26 +19,20 @@ if ($selected -gt 1) {
   throw "choose only one of -RequestSms, -SmsCode, or -Disconnect"
 }
 
-$commonArgs = @("-HostName", $HostName, "-User", $User)
-if (-not [string]::IsNullOrWhiteSpace($IdentityFile)) {
-  $commonArgs += @("-IdentityFile", $IdentityFile)
+# The caller scripts share target validation and environment fallbacks.
+$commonArgs = @{
+  HostName = $HostName
+  User = $User
+  IdentityFile = $IdentityFile
+  PveHost = $PveHost
+  Ctid = $Ctid
 }
-
 if ($Disconnect) {
-  & powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "disconnect-atrust-lite.ps1") @commonArgs
-  exit $LASTEXITCODE
+  & (Join-Path $PSScriptRoot "disconnect-atrust-lite.ps1") @commonArgs
+} elseif ($SmsCode) {
+  & (Join-Path $PSScriptRoot "submit-atrust-lite-sms.ps1") @commonArgs -SmsCode $SmsCode
+} elseif ($RequestSms) {
+  & (Join-Path $PSScriptRoot "request-atrust-lite-sms.ps1") @commonArgs
+} else {
+  & (Join-Path $PSScriptRoot "check-atrust-lite-live.ps1") @commonArgs -Expect Any
 }
-
-if (-not [string]::IsNullOrWhiteSpace($SmsCode)) {
-  $submitArgs = $commonArgs + @("-SmsCode", $SmsCode)
-  & powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "submit-atrust-lite-sms.ps1") @submitArgs
-  exit $LASTEXITCODE
-}
-
-if ($RequestSms) {
-  & powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "request-atrust-lite-sms.ps1") @commonArgs
-  exit $LASTEXITCODE
-}
-
-& powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "check-atrust-lite-live.ps1") @commonArgs -Expect Any
-exit $LASTEXITCODE

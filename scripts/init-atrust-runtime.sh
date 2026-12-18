@@ -1,6 +1,100 @@
 #!/bin/bash
 set -euo pipefail
 
+# Shared with build-oci-tar.sh for previously initialized roots. Never replace
+# their glibc baseline with the compiler host's loader or C runtime.
+copy_non_glibc_deps() {
+  local root="$1" dep
+  shift
+  LC_ALL=C ldd "$@" | awk '/=> \// {print $3}' | sort -u | while IFS= read -r dep; do
+    case "${dep##*/}" in
+      libc.so.*|ld-linux*|libm.so.*|libpthread.so.*|libdl.so.*|librt.so.*|libresolv.so.*|libnss_*.so.*|libutil.so.*) continue ;;
+    esac
+    install -d -m 0755 "${root}$(dirname "${dep}")"
+    rm -f "${root}${dep}"
+    cp -aL "${dep}" "${root}${dep}"
+  done
+}
+
+copy_xtables_plugins() {
+  local root="$1" dir
+  for dir in /usr/lib/x86_64-linux-gnu/xtables /usr/lib/xtables; do
+    [[ -d "${dir}" ]] || continue
+    install -d -m 0755 "${root}${dir}"
+    cp -a "${dir}/." "${root}${dir}/"
+    copy_non_glibc_deps "${root}" "${dir}"/*.so
+  done
+}
+
+install_iptables_hooks() {
+  local root="$1" exec_path
+  install -d -m 0755 "${root}/usr/local/bin" "${root}/usr/sbin"
+  cat >"${root}/usr/local/bin/detect-iptables.sh" <<'EOF'
+#!/bin/sh
+set -eu
+iptables_type=legacy
+if [ -z "${IPTABLES_LEGACY:-}" ] &&
+   [ -z "$(xtables-legacy-multi iptables-save 2>/dev/null || true)" ] &&
+   xtables-nft-multi iptables-save >/dev/null 2>&1 &&
+   xtables-nft-multi iptables -A INPUT -j ACCEPT >/dev/null 2>&1 &&
+   xtables-nft-multi iptables -D INPUT -j ACCEPT >/dev/null 2>&1; then
+  iptables_type=nft
+fi
+echo "$iptables_type" >/etc/iptables-type
+for exec in \
+  /usr/sbin/iptables /usr/sbin/iptables-legacy /usr/sbin/iptables-nft \
+  /usr/sbin/iptables-save /usr/sbin/iptables-legacy-save /usr/sbin/iptables-nft-save \
+  /usr/sbin/iptables-restore /usr/sbin/iptables-legacy-restore /usr/sbin/iptables-nft-restore; do
+  ln -sf /usr/sbin/xtables-echook-multi "$exec"
+done
+echo "export ECHACK_NOWARN=1"
+EOF
+  chmod 0755 "${root}/usr/local/bin/detect-iptables.sh"
+
+  cat >"${root}/usr/sbin/xtables-echook-multi" <<'EOF'
+#!/bin/sh
+name="$(basename "$0")"
+iptables_type="$(cat /etc/iptables-type 2>/dev/null || echo legacy)"
+xtables_multi="xtables-${iptables_type}-multi"
+
+if [ -z "${ECHACK_NOWARN:-}" ]; then
+  echo "# warning: using ${iptables_type} iptables through aTrust lite hook" >&2
+fi
+
+case "$name" in
+  iptables|iptables-legacy|iptables-nft)
+    [ "$*" = "-t filter -A SANGFOR_VIRTUAL -j DROP" ] && exit 0
+    subcommand=iptables
+    ;;
+  iptables-save|iptables-nft-save|iptables-legacy-save)
+    subcommand=iptables-save
+    ;;
+  iptables-restore|iptables-nft-restore|iptables-legacy-restore)
+    sed -E 's/ -j DNAT --to-destination 127\.0\.0\.1:4440$/ -j REDIRECT --to-ports 4440/' | "$xtables_multi" iptables-restore "$@"
+    exit $?
+    ;;
+  *)
+    echo "unknown xtables hook subcommand: $name" >&2
+    exit 1
+    ;;
+esac
+
+exec "$xtables_multi" "$subcommand" "$@"
+EOF
+  chmod 0755 "${root}/usr/sbin/xtables-echook-multi"
+
+  for exec_path in \
+    /usr/sbin/iptables /usr/sbin/iptables-legacy /usr/sbin/iptables-nft \
+    /usr/sbin/iptables-save /usr/sbin/iptables-legacy-save /usr/sbin/iptables-nft-save \
+    /usr/sbin/iptables-restore /usr/sbin/iptables-legacy-restore /usr/sbin/iptables-nft-restore; do
+    ln -sf /usr/sbin/xtables-echook-multi "${root}${exec_path}"
+  done
+}
+
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+  return 0
+fi
+
 usage() {
   cat <<'USAGE'
 Usage:
@@ -223,7 +317,10 @@ copy_dep() {
       copy_to_root "${dep}" "${dep#${EXTRACT_ROOT}}"
       ;;
     /*)
-      copy_to_root "${dep}" "${dep}"
+      # A merged-/usr host can resolve /lib symlinks into a different tree.
+      install -d -m 0755 "${OUTPUT_ROOT}$(dirname "${dep}")"
+      rm -f "${OUTPUT_ROOT}${dep}"
+      cp -aL "${dep}" "${OUTPUT_ROOT}${dep}"
       ;;
   esac
 }
@@ -243,7 +340,9 @@ copy_elf_deps() {
 copy_host_bin() {
   local bin="$1"
   [[ -e "${bin}" || -L "${bin}" ]] || return 0
-  copy_to_root "${bin}" "${bin}"
+  # Keep /bin/sh and alternatives such as awk usable without host symlinks.
+  install -d -m 0755 "${OUTPUT_ROOT}$(dirname "${bin}")"
+  cp -aL "${bin}" "${OUTPUT_ROOT}${bin}"
   local resolved
   resolved="$(readlink -f "${bin}" 2>/dev/null || true)"
   if [[ -n "${resolved}" ]]; then
@@ -310,6 +409,7 @@ for bin in \
   /usr/sbin/xtables-nft-multi; do
   copy_host_bin "${bin}"
 done
+copy_xtables_plugins "${OUTPUT_ROOT}"
 
 sysctl_bin="$(readlink -f /usr/sbin/sysctl 2>/dev/null || true)"
 if [[ -n "${sysctl_bin}" ]]; then
@@ -321,7 +421,8 @@ copy_to_root /etc/nsswitch.conf
 copy_to_root /etc/ssl/certs
 copy_to_root /usr/lib/x86_64-linux-gnu/gconv
 copy_to_root /usr/lib/locale/C.utf8
-copy_to_root /lib64/ld-linux-x86-64.so.2
+install -d -m 0755 "${OUTPUT_ROOT}/lib64"
+cp -aL /lib64/ld-linux-x86-64.so.2 "${OUTPUT_ROOT}/lib64/ld-linux-x86-64.so.2"
 
 install -d -m 0755 \
   "${OUTPUT_ROOT}/dev" \
@@ -391,27 +492,7 @@ exit 0
 EOF
 chmod 0755 "${OUTPUT_ROOT}/usr/bin/systemctl"
 
-cat >"${OUTPUT_ROOT}/usr/local/bin/detect-iptables.sh" <<'EOF'
-#!/bin/sh
-set -eu
-iptables_type=legacy
-if [ -z "${IPTABLES_LEGACY:-}" ] &&
-   [ -z "$(xtables-legacy-multi iptables-save 2>/dev/null || true)" ] &&
-   xtables-nft-multi iptables-save >/dev/null 2>&1 &&
-   xtables-nft-multi iptables -A INPUT -j ACCEPT >/dev/null 2>&1 &&
-   xtables-nft-multi iptables -D INPUT -j ACCEPT >/dev/null 2>&1; then
-  iptables_type=nft
-fi
-echo "$iptables_type" >/etc/iptables-type
-for exec in \
-  /usr/sbin/iptables /usr/sbin/iptables-legacy /usr/sbin/iptables-nft \
-  /usr/sbin/iptables-save /usr/sbin/iptables-legacy-save /usr/sbin/iptables-nft-save \
-  /usr/sbin/iptables-restore /usr/sbin/iptables-legacy-restore /usr/sbin/iptables-nft-restore; do
-  ln -sf /usr/sbin/xtables-echook-multi "$exec"
-done
-echo "export ECHACK_NOWARN=1"
-EOF
-chmod 0755 "${OUTPUT_ROOT}/usr/local/bin/detect-iptables.sh"
+install_iptables_hooks "${OUTPUT_ROOT}"
 
 cat >"${OUTPUT_ROOT}/usr/local/bin/detect-route.sh" <<'EOF'
 #!/bin/sh
@@ -437,38 +518,6 @@ echo 'close_port() { true; }'
 EOF
 chmod 0755 "${OUTPUT_ROOT}/usr/local/bin/detect-route.sh"
 
-cat >"${OUTPUT_ROOT}/usr/sbin/xtables-echook-multi" <<'EOF'
-#!/bin/sh
-name="$(basename "$0")"
-iptables_type="$(cat /etc/iptables-type 2>/dev/null || echo legacy)"
-xtables_multi="xtables-${iptables_type}-multi"
-
-if [ -z "${ECHACK_NOWARN:-}" ]; then
-  echo "# warning: using ${iptables_type} iptables through aTrust lite hook" >&2
-fi
-
-case "$name" in
-  iptables|iptables-legacy|iptables-nft)
-    [ "$*" = "-t filter -A SANGFOR_VIRTUAL -j DROP" ] && exit 0
-    subcommand=iptables
-    ;;
-  iptables-save|iptables-nft-save|iptables-legacy-save)
-    subcommand=iptables-save
-    ;;
-  iptables-restore|iptables-nft-restore|iptables-legacy-restore)
-    sed -E 's/ -j DNAT --to-destination 127\.0\.0\.1:4440$/ -j REDIRECT --to-ports 4440/' | "$xtables_multi" iptables-restore "$@"
-    exit $?
-    ;;
-  *)
-    echo "unknown xtables hook subcommand: $name" >&2
-    exit 1
-    ;;
-esac
-
-exec "$xtables_multi" "$subcommand" "$@"
-EOF
-chmod 0755 "${OUTPUT_ROOT}/usr/sbin/xtables-echook-multi"
-
 cat >"${OUTPUT_ROOT}/usr/sbin/sysctl-hook" <<'EOF'
 #!/bin/sh
 if [ "x$*" = "x-w net.ipv4.conf.utun7.route_localnet=1" ]; then
@@ -483,12 +532,6 @@ EOF
 chmod 0755 "${OUTPUT_ROOT}/usr/sbin/sysctl-hook"
 
 ln -sf /usr/sbin/sysctl-hook "${OUTPUT_ROOT}/usr/sbin/sysctl"
-for exec in \
-  /usr/sbin/iptables /usr/sbin/iptables-legacy /usr/sbin/iptables-nft \
-  /usr/sbin/iptables-save /usr/sbin/iptables-legacy-save /usr/sbin/iptables-nft-save \
-  /usr/sbin/iptables-restore /usr/sbin/iptables-legacy-restore /usr/sbin/iptables-nft-restore; do
-  ln -sf /usr/sbin/xtables-echook-multi "${OUTPUT_ROOT}${exec}"
-done
 for exec in \
   /usr/sbin/ip6tables /usr/sbin/ip6tables-legacy /usr/sbin/ip6tables-save \
   /usr/sbin/ip6tables-legacy-save /usr/sbin/ip6tables-restore \
@@ -519,13 +562,15 @@ verify_runtime_deps() {
   local runtime_ld_path missing
   runtime_ld_path="${OUTPUT_ROOT}/usr/share/sangfor/aTrust:${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin:${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/lib"
   missing="$(
-    LD_LIBRARY_PATH="${runtime_ld_path}" \
-      ldd \
-        "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/libaTrustSDK.so" \
-        "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/plugins/aTrustCore/libaTrustCore.so" \
-        "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/aTrustAgent" \
-        "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/aTrustXtunnel-64" \
-        2>/dev/null | awk '/not found/ { print $1 }' | sort -u
+    (
+      LD_LIBRARY_PATH="${runtime_ld_path}" \
+        ldd \
+          "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/libaTrustSDK.so" \
+          "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/plugins/aTrustCore/libaTrustCore.so" \
+          "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/aTrustAgent" \
+          "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/aTrustXtunnel-64" \
+          2>/dev/null || true
+    ) | awk '/not found/ { print $1 }' | sort -u
   )"
   if [[ -n "${missing}" ]]; then
     cat >&2 <<EOF

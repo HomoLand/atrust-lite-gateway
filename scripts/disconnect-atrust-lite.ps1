@@ -1,50 +1,26 @@
 param(
   [string]$HostName = "",
   [string]$User = "",
-  [string]$IdentityFile = ""
+  [string]$IdentityFile = "",
+  [string]$PveHost = "",
+  [string]$Ctid = ""
 )
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "atrust-lite-ops-common.ps1")
 
-$ssh = Resolve-AtrustLiteSsh -HostName $HostName -User $User -IdentityFile $IdentityFile
-$prelude = Get-AtrustLiteRemotePrelude
+$ssh = Resolve-AtrustLiteSsh -HostName $HostName -User $User -IdentityFile $IdentityFile -PveHost $PveHost -Ctid $Ctid
+$prelude = Get-AtrustLiteRemotePrelude -Ssh $ssh
 
 $remoteScript = @"
 set -euo pipefail
 $prelude
 
-token="`$(atrust_helper_token)"
-export ATRUST_HELPER_TOKEN="`${token}"
-
 echo "== disconnect-response =="
-python3 - <<'PY'
-from urllib.request import Request, urlopen
-import os
-req = Request(
-    "http://127.0.0.1:54680/disconnect",
-    data=b"{}",
-    method="POST",
-    headers={
-        "Authorization": "Bearer " + os.environ["ATRUST_HELPER_TOKEN"],
-        "Content-Type": "application/json",
-    },
-)
-with urlopen(req, timeout=90) as resp:
-    print(resp.read().decode())
-PY
+atrust_helper_request POST /disconnect '{}' 90
 
 echo "== status-after =="
-python3 - <<'PY'
-from urllib.request import Request, urlopen
-import os
-req = Request(
-    "http://127.0.0.1:54680/status",
-    headers={"Authorization": "Bearer " + os.environ["ATRUST_HELPER_TOKEN"]},
-)
-with urlopen(req, timeout=30) as resp:
-    print(resp.read().decode())
-PY
+atrust_helper_request GET /status
 
 echo "== runtime-mode =="
 atrust_runtime_mode

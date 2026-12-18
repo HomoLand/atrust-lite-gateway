@@ -3,23 +3,23 @@ param(
   [string]$User = "",
   [string]$IdentityFile = "",
   [ValidateSet("Any", "Idle", "PendingSms", "Connected")]
-  [string]$Expect = "Any"
+  [string]$Expect = "Any",
+  [string]$PveHost = "",
+  [string]$Ctid = ""
 )
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "atrust-lite-ops-common.ps1")
 
-$ssh = Resolve-AtrustLiteSsh -HostName $HostName -User $User -IdentityFile $IdentityFile
-$prelude = Get-AtrustLiteRemotePrelude
+$ssh = Resolve-AtrustLiteSsh -HostName $HostName -User $User -IdentityFile $IdentityFile -PveHost $PveHost -Ctid $Ctid
+$prelude = Get-AtrustLiteRemotePrelude -Ssh $ssh
 
 $remoteScript = @"
 set -euo pipefail
 $prelude
 
 echo "== helper-status =="
-token="`$(atrust_helper_token)"
-curl -fsS -H "Authorization: Bearer `${token}" "http://127.0.0.1:54680/status"
-echo
+atrust_helper_request GET /status
 
 echo "== runtime-mode =="
 atrust_runtime_mode
@@ -34,7 +34,11 @@ echo "== runtime-package =="
 atrust_no_external_socks_binary
 
 echo "== helper-files =="
-ls -1 /srv/atrust-vpn/helper 2>/dev/null || true
+if [[ -n "`$pve_ctid" ]]; then
+  atrust_runtime_cmd 'echo /opt/atrust-lite/*'
+else
+  ls -1 /srv/atrust-vpn/helper 2>/dev/null || true
+fi
 
 echo "== forbidden-processes =="
 atrust_forbidden_processes
@@ -60,7 +64,7 @@ $helperFiles = Read-TextSection -Output $output -Start "helper-files" -End "forb
 $forbiddenProcesses = Read-TextSection -Output $output -Start "forbidden-processes" -End "embedded-socks"
 $socksGate = Read-TextSection -Output $output -Start "socks-gate" -End "network"
 
-Assert-Text ($runtimeMode -eq "host" -or $runtimeMode -eq "docker") "unsupported runtime mode: $runtimeMode"
+Assert-Text ($runtimeMode -in @("host", "docker", "pve-oci")) "unsupported runtime mode: $runtimeMode"
 Assert-Text ($output.Contains("no-external-socks-binary")) "runtime must use the embedded Rust SOCKS listener"
 Assert-Text (-not $helperFiles.Contains("atrust-sdk-helper")) "runtime helper directory must not contain C helper binaries or source"
 Assert-Text (-not $helperFiles.Contains("atrust-sdk-helper.py")) "runtime helper directory must not contain the legacy Python helper"
@@ -77,7 +81,7 @@ switch ($Expect) {
     Assert-Text (-not $processSection.Contains("aTrustXtunnel-64")) "idle runtime must not run aTrustXtunnel"
     Assert-Text (-not $processSection.Contains("microsocks")) "idle runtime must not run an external SOCKS process"
     Assert-Text (Test-AtrustGateClosed $socksGate) "idle host SOCKS gate must be closed: $socksGate"
-    if ($runtimeMode -eq "host") {
+    if ($runtimeMode -in @("host", "pve-oci")) {
       $rssMatch = [regex]::Match($statsSection, 'rss_kib=(\d+)')
       Assert-Text $rssMatch.Success "could not parse host RSS stats"
       Assert-Text (([int]$rssMatch.Groups[1].Value) -le 32768) "idle host supervisor RSS must stay at or below 32MiB"

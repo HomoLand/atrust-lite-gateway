@@ -131,6 +131,40 @@ age and size for vendor and supervisor logs. A journald drop-in bounds system
 logs independently. Neither policy removes credentials or aTrust session
 state.
 
+## PVE 9.1 OCI Mode
+
+`scripts/build-oci-tar.sh` builds a single-layer OCI Image Layout archive for
+native unprivileged LXC import. Both a licensed local package and a trusted
+`--from-root` use a fresh staging root, xtables plugins, a freshly installed
+supervisor and staged ELF checks. The builder removes runtime homes, sessions,
+logs and temporary state and resets local host/resolver files before packing.
+Use only a dedicated runtime root, not a general-purpose machine filesystem.
+
+The Rust supervisor is PID 1. `ATRUST_AUTO_DETECT_IPTABLES=1` selects the
+backend before network initialization. `ATRUST_HELPER_REQUIRE_TOKEN=1` rejects
+requests without a configured token; `ATRUST_SOCKS_GATE_SELF_MANAGE=1` owns
+the non-loopback INPUT reject rule inside the container. Memory and firewall
+start closed regardless of the persisted gate file. Loopback probes can run
+before opening. External SOCKS clients are checked at accept and again before
+CONNECT. `/status` exposes `socksGate` and `dnsFacade` alongside SDK health.
+SIGTERM stops listeners and gives vendor children up to three seconds to exit.
+
+Only server, token, username, password and domain reload per request. Optional
+`ATRUST_XTUNNEL_GOMEMLIMIT` and `ATRUST_XTUNNEL_GOGC` apply to the tunnel child.
+With `ATRUST_DNS_FACADE_PORT` and `ATRUST_DNS_FACADE_DOMAINS` configured, the
+stateless UDP/TCP facade uses `ATRUST_DNS_FACADE_BIND` and checks
+`ATRUST_DNS_FACADE_ALLOWED_CLIENTS` before parsing requests. Other variables
+under `ATRUST_DNS_FACADE_` are `UPSTREAM_HOST`, `UPSTREAM_PORT`, `TTL`,
+`TIMEOUT_MS`, `MAX_WORKERS`, `ALLOW_FAKE_IP` and `SELF_REDIRECT`. No tunnel or
+non-A means NOERROR without addresses. Upstream NXDOMAIN is preserved;
+truncation, malformed replies and I/O errors produce SERVFAIL. The optional
+OUTPUT redirect is installed only after both binds and never points the
+upstream port-53 query back to the facade. Health checks use native UDP DNS.
+
+Operator mode `pve-oci` uses `-PveHost` and `-Ctid` together. Container commands
+must succeed via `pct exec`; there is no host-shell fallback. RSS measures the
+supervisor, not the cgroup `memory.current` reported separately.
+
 ## Configuration
 
 Common workstation variables:

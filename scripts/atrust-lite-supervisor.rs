@@ -3,7 +3,10 @@ use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::mem;
-use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
+    UdpSocket,
+};
 use std::os::raw::{c_char, c_int, c_long, c_uchar, c_void};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
@@ -34,10 +37,12 @@ const SSL_VERIFY_PEER: c_int = 0x01;
 const SSL_CTRL_SET_TLSEXT_HOSTNAME: c_int = 55;
 const SIGTERM: c_int = 15;
 const SIGINT: c_int = 2;
+const SIGKILL: c_int = 9;
 const WNOHANG: c_int = 1;
 
 static TERMINATE: AtomicBool = AtomicBool::new(false);
 static ACTIVE_SOCKS_CLIENTS: AtomicUsize = AtomicUsize::new(0);
+static SOCKS_GATE_OPEN: AtomicBool = AtomicBool::new(false);
 
 type AtrustInitial = unsafe extern "C" fn(*const c_char) -> c_int;
 type AtrustUninitial = unsafe extern "C" fn();
@@ -89,6 +94,7 @@ extern "C" {
 
 extern "C" fn handle_signal(_sig: c_int) {
     TERMINATE.store(true, Ordering::SeqCst);
+    SOCKS_GATE_OPEN.store(false, Ordering::SeqCst);
 }
 
 #[derive(Clone)]
@@ -96,6 +102,13 @@ struct Config {
     sdk_path: String,
     server: String,
     helper_env_file: String,
+    helper_require_token: bool,
+    socks_gate_self_manage: bool,
+    primary_dns: String,
+    secondary_dns: String,
+    dns_facade: DnsFacadeConfig,
+    xtunnel_gomemlimit: String,
+    xtunnel_gogc: String,
     bind_addr: String,
     port: u16,
     token: String,
@@ -134,10 +147,22 @@ struct Config {
 
 impl Config {
     fn load() -> Self {
+        let state_dir = env_value("ATRUST_STATE_DIR", DEFAULT_STATE_DIR);
+        let state_path = |default: &str| default.replacen(DEFAULT_STATE_DIR, &state_dir, 1);
         let mut cfg = Self {
+            helper_require_token: env_flag_enabled("ATRUST_HELPER_REQUIRE_TOKEN", false),
+            socks_gate_self_manage: env_flag_enabled("ATRUST_SOCKS_GATE_SELF_MANAGE", false),
+            primary_dns: env_value("ATRUST_BOOTSTRAP_DNS_PRIMARY", "223.5.5.5"),
+            secondary_dns: env_value("ATRUST_BOOTSTRAP_DNS_SECONDARY", "119.29.29.29"),
+            dns_facade: DnsFacadeConfig::load(),
+            xtunnel_gomemlimit: env_value("ATRUST_XTUNNEL_GOMEMLIMIT", ""),
+            xtunnel_gogc: env_value("ATRUST_XTUNNEL_GOGC", ""),
             sdk_path: env_value("ATRUST_SDK_LIB", DEFAULT_SDK_PATH),
-            server: env_value("ATRUST_SERVER", ""),
-            helper_env_file: env_value("ATRUST_HELPER_ENV_FILE", DEFAULT_HELPER_ENV_FILE),
+            server: String::new(),
+            helper_env_file: env_value(
+                "ATRUST_HELPER_ENV_FILE",
+                &state_path(DEFAULT_HELPER_ENV_FILE),
+            ),
             bind_addr: env_value("ATRUST_HELPER_BIND", "0.0.0.0"),
             port: env_value("ATRUST_HELPER_PORT", "54680")
                 .parse()
@@ -145,17 +170,17 @@ impl Config {
             token: String::new(),
             username: String::new(),
             password: String::new(),
-            domain: env_value("ATRUST_DOMAIN", ""),
+            domain: String::new(),
             connected_signal_file: env_value(
                 "ATRUST_CONNECTED_SIGNAL_FILE",
-                DEFAULT_CONNECTED_SIGNAL_FILE,
+                &state_path(DEFAULT_CONNECTED_SIGNAL_FILE),
             ),
             vpn_root: env_value("VPN_ROOT", DEFAULT_VPN_ROOT),
             vpn_bin: env_value("VPN_BIN", DEFAULT_VPN_BIN),
             socks_bind: env_value("ATRUST_SOCKS_BIND", "0.0.0.0"),
             socks_gate_state_file: env_value(
                 "ATRUST_SOCKS_GATE_STATE_FILE",
-                DEFAULT_SOCKS_GATE_STATE_FILE,
+                &state_path(DEFAULT_SOCKS_GATE_STATE_FILE),
             ),
             socks_port: env_value("ATRUST_SOCKS_PORT", "1080")
                 .parse()
@@ -211,30 +236,18 @@ impl Config {
                 .parse()
                 .unwrap_or(8),
         };
-        cfg.load_env_file();
-        if let Ok(value) = env::var("ATRUST_HELPER_TOKEN") {
-            if !value.is_empty() {
-                cfg.token = value;
-            }
-        }
-        if let Ok(value) = env::var("ATRUST_USERNAME") {
-            if !value.is_empty() {
-                cfg.username = value;
-            }
-        }
-        if let Ok(value) = env::var("ATRUST_PASSWORD") {
-            if !value.is_empty() {
-                cfg.password = value;
-            }
-        }
+        cfg.load_env_file(true);
         cfg
     }
 
-    fn load_env_file(&mut self) {
-        let content = match fs::read_to_string(&self.helper_env_file) {
-            Ok(content) => content,
-            Err(_) => return,
-        };
+    fn load_env_file(&mut self, startup: bool) {
+        // Never retain deleted credentials, including when the file disappears.
+        self.server = env_value("ATRUST_SERVER", "");
+        self.domain = env_value("ATRUST_DOMAIN", "");
+        self.token.clear();
+        self.username.clear();
+        self.password.clear();
+        let content = fs::read_to_string(&self.helper_env_file).unwrap_or_default();
         for raw in content.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -244,20 +257,34 @@ impl Config {
                 Some(pair) => pair,
                 None => continue,
             };
-            self.set_value(key.trim(), trim_env_value(value.trim()));
+            let value = trim_env_value(value.trim());
+            match key.trim() {
+                "ATRUST_SERVER" => self.server = value,
+                "ATRUST_HELPER_TOKEN" => self.token = value,
+                "ATRUST_USERNAME" => self.username = value,
+                "ATRUST_PASSWORD" => self.password = value,
+                "ATRUST_DOMAIN" => self.domain = value,
+                key if startup => self.set_startup_value(key, value),
+                _ => {}
+            }
         }
+        self.token = env_value("ATRUST_HELPER_TOKEN", &self.token);
+        self.username = env_value("ATRUST_USERNAME", &self.username);
+        self.password = env_value("ATRUST_PASSWORD", &self.password);
     }
 
-    fn set_value(&mut self, key: &str, value: String) {
+    fn set_startup_value(&mut self, key: &str, value: String) {
         match key {
             "ATRUST_SDK_LIB" => self.sdk_path = value,
-            "ATRUST_SERVER" => self.server = value,
             "ATRUST_HELPER_BIND" => self.bind_addr = value,
             "ATRUST_HELPER_PORT" => self.port = value.parse().unwrap_or(54680),
-            "ATRUST_HELPER_TOKEN" => self.token = value,
-            "ATRUST_USERNAME" => self.username = value,
-            "ATRUST_PASSWORD" => self.password = value,
-            "ATRUST_DOMAIN" => self.domain = value,
+            "ATRUST_HELPER_REQUIRE_TOKEN" => self.helper_require_token |= flag_enabled(&value),
+            "ATRUST_SOCKS_GATE_SELF_MANAGE" => self.socks_gate_self_manage |= flag_enabled(&value),
+            "ATRUST_BOOTSTRAP_DNS_PRIMARY" => self.primary_dns = value,
+            "ATRUST_BOOTSTRAP_DNS_SECONDARY" => self.secondary_dns = value,
+            "ATRUST_XTUNNEL_GOMEMLIMIT" => self.xtunnel_gomemlimit = value,
+            "ATRUST_XTUNNEL_GOGC" => self.xtunnel_gogc = value,
+            key if key.starts_with("ATRUST_DNS_FACADE_") => self.dns_facade.set(key, value),
             "ATRUST_CONNECTED_SIGNAL_FILE" => self.connected_signal_file = value,
             "VPN_ROOT" => self.vpn_root = value,
             "VPN_BIN" => self.vpn_bin = value,
@@ -308,6 +335,13 @@ impl Config {
             }
             _ => {}
         }
+    }
+
+    fn library_path(&self) -> String {
+        format!(
+            "{}:{}:{}/resources/lib",
+            self.vpn_root, self.vpn_bin, self.vpn_root
+        )
     }
 
     fn keepalive_urls(&self) -> Vec<String> {
@@ -665,9 +699,8 @@ impl OpenSslApi {
         while read < output.len() {
             let remaining = output.len() - read;
             let chunk = remaining.min(c_int::MAX as usize) as c_int;
-            let count = unsafe {
-                (self.ssl_read)(ssl, output[read..].as_mut_ptr() as *mut c_void, chunk)
-            };
+            let count =
+                unsafe { (self.ssl_read)(ssl, output[read..].as_mut_ptr() as *mut c_void, chunk) };
             if count <= 0 {
                 return Err(self.ssl_error("response read", ssl, count));
             }
@@ -720,6 +753,16 @@ impl SocksDnsFallback {
             )
         })
     }
+
+    fn ipv4_endpoint(&self) -> Option<(Ipv4Addr, u16)> {
+        if self.resolver.is_empty() || self.tls_name.is_empty() || self.domains.is_empty() {
+            return None;
+        }
+        match self.resolver.parse::<SocketAddr>().ok()? {
+            SocketAddr::V4(addr) if addr.port() > 0 => Some((*addr.ip(), addr.port())),
+            _ => None,
+        }
+    }
 }
 
 fn build_dns_a_query(host: &str, id: u16) -> Result<Vec<u8>, String> {
@@ -747,30 +790,59 @@ fn build_dns_a_query(host: &str, id: u16) -> Result<Vec<u8>, String> {
     Ok(query)
 }
 
-fn skip_dns_name(packet: &[u8], mut offset: usize) -> Result<usize, String> {
-    loop {
-        let length = *packet
-            .get(offset)
-            .ok_or_else(|| "DNS name exceeds packet".to_string())?;
-        if length == 0 {
-            return Ok(offset + 1);
+fn dns_name(packet: &[u8], mut offset: usize) -> Result<(String, usize), String> {
+    let mut name = String::new();
+    let mut end = None;
+    let mut limit = offset;
+    for _ in 0..128 {
+        let len = *packet.get(offset).ok_or("truncated DNS name")? as usize;
+        if len == 0 {
+            return Ok((name, end.unwrap_or(offset + 1)));
         }
-        if length & 0xc0 == 0xc0 {
-            if packet.get(offset + 1).is_none() {
-                return Err("DNS compression pointer is truncated".to_string());
+        if len & 0xc0 == 0xc0 {
+            let target = (dns_u16(packet, offset)? & 0x3fff) as usize;
+            // A pointer must refer to an earlier name, never itself or the header.
+            if target < 12 || target >= limit {
+                return Err("invalid DNS compression pointer".into());
             }
-            return Ok(offset + 2);
+            end.get_or_insert(offset + 2);
+            limit = target;
+            offset = target;
+            continue;
         }
-        if length & 0xc0 != 0 {
-            return Err("DNS name has an invalid label type".to_string());
+        if len > 63 {
+            return Err("invalid DNS label type".into());
         }
-        offset = offset
-            .checked_add(1 + length as usize)
-            .ok_or_else(|| "DNS name offset overflow".to_string())?;
-        if offset > packet.len() {
-            return Err("DNS label exceeds packet".to_string());
+        offset += 1;
+        let label = packet
+            .get(offset..offset + len)
+            .ok_or("truncated DNS label")?;
+        if !label.is_ascii() || label.contains(&b'.') || label.contains(&0) {
+            return Err("invalid DNS label".into());
         }
+        if !name.is_empty() {
+            name.push('.');
+        }
+        name.push_str(std::str::from_utf8(label).map_err(|_| "invalid DNS name")?);
+        if name.len() > 253 {
+            return Err("oversized DNS name".into());
+        }
+        offset += len;
     }
+    Err("too many DNS labels".into())
+}
+
+fn dns_question(packet: &[u8]) -> Result<(String, u16, u16, usize), String> {
+    if dns_u16(packet, 4)? != 1 {
+        return Err("expected one DNS question".into());
+    }
+    let (name, pos) = dns_name(packet, 12)?;
+    Ok((
+        name,
+        dns_u16(packet, pos)?,
+        dns_u16(packet, pos + 2)?,
+        pos + 4,
+    ))
 }
 
 fn dns_u16(packet: &[u8], offset: usize) -> Result<u16, String> {
@@ -780,7 +852,11 @@ fn dns_u16(packet: &[u8], offset: usize) -> Result<u16, String> {
     Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
 }
 
-fn parse_dns_a_response(packet: &[u8], expected_id: u16) -> Result<Vec<Ipv4Addr>, String> {
+fn parse_dns_reply(
+    packet: &[u8],
+    expected_id: u16,
+    host: &str,
+) -> Result<(u16, Vec<Ipv4Addr>), String> {
     if packet.len() < 12 {
         return Err("DNS response is shorter than its header".to_string());
     }
@@ -788,25 +864,19 @@ fn parse_dns_a_response(packet: &[u8], expected_id: u16) -> Result<Vec<Ipv4Addr>
         return Err("DNS response ID does not match the query".to_string());
     }
     let flags = dns_u16(packet, 2)?;
-    if flags & 0x8000 == 0 {
-        return Err("DNS packet is not a response".to_string());
+    if flags & 0xfa00 != 0x8000 {
+        return Err("invalid or truncated DNS response".into());
     }
-    if flags & 0x000f != 0 {
-        return Err(format!("DNS response returned rcode {}", flags & 0x000f));
+    let (name, qtype, class, mut offset) = dns_question(packet)?;
+    if qtype != 1 || class != 1 || !name.eq_ignore_ascii_case(host.trim_end_matches('.')) {
+        return Err("DNS response question mismatch".into());
     }
-    let questions = dns_u16(packet, 4)? as usize;
+    let rcode = flags & 15;
     let answers = dns_u16(packet, 6)? as usize;
-    let mut offset = 12usize;
-    for _ in 0..questions {
-        offset = skip_dns_name(packet, offset)?;
-        offset = offset
-            .checked_add(4)
-            .filter(|value| *value <= packet.len())
-            .ok_or_else(|| "DNS question is truncated".to_string())?;
-    }
+    let records = answers + dns_u16(packet, 8)? as usize + dns_u16(packet, 10)? as usize;
     let mut addresses = Vec::new();
-    for _ in 0..answers {
-        offset = skip_dns_name(packet, offset)?;
+    for index in 0..records {
+        offset = dns_name(packet, offset)?.1;
         let record_type = dns_u16(packet, offset)?;
         let class = dns_u16(packet, offset + 2)?;
         let data_length = dns_u16(packet, offset + 8)? as usize;
@@ -816,10 +886,25 @@ fn parse_dns_a_response(packet: &[u8], expected_id: u16) -> Result<Vec<Ipv4Addr>
         let data = packet
             .get(offset..offset + data_length)
             .ok_or_else(|| "DNS answer data is truncated".to_string())?;
-        if record_type == 1 && class == 1 && data.len() == 4 {
+        if record_type == 1 && class == 1 && index < answers && rcode == 0 {
+            if data.len() != 4 {
+                return Err("invalid DNS A record length".into());
+            }
             addresses.push(Ipv4Addr::new(data[0], data[1], data[2], data[3]));
         }
         offset += data_length;
+    }
+    Ok((rcode, addresses))
+}
+
+fn parse_dns_a_response(
+    packet: &[u8],
+    expected_id: u16,
+    host: &str,
+) -> Result<Vec<Ipv4Addr>, String> {
+    let (rcode, addresses) = parse_dns_reply(packet, expected_id, host)?;
+    if rcode != 0 {
+        return Err(format!("DNS response returned rcode {}", rcode));
     }
     if addresses.is_empty() {
         return Err("DNS response contains no IPv4 address".to_string());
@@ -872,7 +957,325 @@ fn query_ipv4_over_tls(
         &framed_query,
         TlsResponseMode::DnsFrame,
     )?;
-    parse_dns_a_response(&response, query_id)
+    parse_dns_a_response(&response, query_id, host)
+}
+
+fn dns_endpoint(host: &str, port: u16) -> io::Result<SocketAddr> {
+    (host, port)
+        .to_socket_addrs()?
+        .find(SocketAddr::is_ipv4)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no IPv4 DNS upstream"))
+}
+
+fn query_dns_udp(
+    host: &str,
+    upstream: SocketAddr,
+    timeout: Duration,
+) -> Result<(u16, Vec<Ipv4Addr>), String> {
+    let id = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos() as u16;
+    let query = build_dns_a_query(host, id)?;
+    let exchange = || -> io::Result<Vec<u8>> {
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        socket.set_read_timeout(Some(timeout))?;
+        socket.set_write_timeout(Some(timeout))?;
+        socket.connect(upstream)?;
+        socket.send(&query)?;
+        let mut packet = vec![0; 65535];
+        let len = socket.recv(&mut packet)?;
+        packet.truncate(len);
+        Ok(packet)
+    };
+    let packet = exchange().map_err(|err| format!("DNS query failed: {}", err))?;
+    parse_dns_reply(&packet, id, host)
+}
+
+#[derive(Clone)]
+struct DnsFacadeConfig {
+    bind: String,
+    port: u16,
+    upstream_host: String,
+    upstream_port: u16,
+    domains: Vec<String>,
+    allowed_clients: Vec<String>,
+    allow_fake_ip: bool,
+    ttl: u32,
+    timeout_ms: u64,
+    max_workers: usize,
+    self_redirect: bool,
+}
+
+impl DnsFacadeConfig {
+    fn load() -> Self {
+        let mut cfg = Self {
+            bind: "0.0.0.0".into(),
+            port: 0,
+            upstream_host: "198.18.255.1".into(),
+            upstream_port: 53,
+            domains: Vec::new(),
+            allowed_clients: Vec::new(),
+            allow_fake_ip: false,
+            ttl: 5,
+            timeout_ms: 1000,
+            max_workers: 64,
+            self_redirect: false,
+        };
+        for (key, value) in env::vars_os() {
+            if let Some(key) = key.to_str().filter(|s| s.starts_with("ATRUST_DNS_FACADE_")) {
+                cfg.set(key, value.to_string_lossy().into_owned());
+            }
+        }
+        cfg
+    }
+
+    fn set(&mut self, key: &str, value: String) {
+        let split = |ch: char| ch == ',' || ch.is_ascii_whitespace();
+        match key {
+            "ATRUST_DNS_FACADE_BIND" => self.bind = value,
+            "ATRUST_DNS_FACADE_PORT" => self.port = value.parse().unwrap_or(0),
+            "ATRUST_DNS_FACADE_UPSTREAM_HOST" => self.upstream_host = value,
+            "ATRUST_DNS_FACADE_UPSTREAM_PORT" => self.upstream_port = value.parse().unwrap_or(53),
+            "ATRUST_DNS_FACADE_DOMAINS" => {
+                self.domains = value
+                    .split(split)
+                    .map(|s| s.trim_matches('.').to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            }
+            // Keep invalid entries nonempty: a typo must not turn into allow-all.
+            "ATRUST_DNS_FACADE_ALLOWED_CLIENTS" => {
+                self.allowed_clients = value
+                    .split(split)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            }
+            "ATRUST_DNS_FACADE_ALLOW_FAKE_IP" => self.allow_fake_ip = flag_enabled(&value),
+            "ATRUST_DNS_FACADE_TTL" => self.ttl = value.parse().unwrap_or(5),
+            "ATRUST_DNS_FACADE_TIMEOUT_MS" => self.timeout_ms = value.parse().unwrap_or(1000),
+            "ATRUST_DNS_FACADE_MAX_WORKERS" => self.max_workers = value.parse().unwrap_or(64),
+            "ATRUST_DNS_FACADE_SELF_REDIRECT" => self.self_redirect = flag_enabled(&value),
+            _ => {}
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.port > 0 && !self.domains.is_empty()
+    }
+
+    fn redirect_ip(&self, primary: &str, upstream: SocketAddr) -> Option<Ipv4Addr> {
+        let ip = primary.parse::<Ipv4Addr>().ok()?;
+        (self.self_redirect && self.enabled() && upstream != SocketAddr::from((ip, 53)))
+            .then_some(ip)
+    }
+
+    fn filter(&self, addresses: Vec<Ipv4Addr>) -> Vec<Ipv4Addr> {
+        let mut result = Vec::new();
+        for ip in addresses {
+            let fake = matches!(ip.octets(), [198, 18 | 19, _, _]);
+            if (ip.is_private() || (self.allow_fake_ip && fake)) && !result.contains(&ip) {
+                result.push(ip);
+            }
+        }
+        result
+    }
+}
+
+fn dns_response(
+    packet: &[u8],
+    end: usize,
+    rcode: u16,
+    addresses: &[Ipv4Addr],
+    ttl: u32,
+) -> Vec<u8> {
+    let mut reply = vec![0; 12];
+    reply[..2].copy_from_slice(&dns_u16(packet, 0).unwrap_or(0).to_be_bytes());
+    let flags = 0x8080 | (dns_u16(packet, 2).unwrap_or(0) & 0x0100) | rcode;
+    reply[2..4].copy_from_slice(&flags.to_be_bytes());
+    if end > 12 {
+        reply[5] = 1;
+        reply.extend_from_slice(&packet[12..end]);
+    }
+    reply[6..8].copy_from_slice(&(addresses.len() as u16).to_be_bytes());
+    for ip in addresses {
+        reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1]);
+        reply.extend_from_slice(&ttl.to_be_bytes());
+        reply.extend_from_slice(&[0, 4]);
+        reply.extend_from_slice(&ip.octets());
+    }
+    reply
+}
+
+struct DnsService {
+    cfg: DnsFacadeConfig,
+    upstream: SocketAddr,
+    vpn_tun: String,
+    workers: AtomicUsize,
+}
+
+impl DnsService {
+    fn answer(&self, packet: &[u8], peer: IpAddr) -> Vec<u8> {
+        let cfg = &self.cfg;
+        if !cfg.allowed_clients.is_empty() && !cfg.allowed_clients.contains(&peer.to_string()) {
+            return dns_response(packet, 0, 5, &[], 0);
+        }
+        let (name, qtype, class, end) = match dns_question(packet) {
+            Ok(q) if packet[2] & 0xfa == 0 => q,
+            _ => return dns_response(packet, 0, 1, &[], 0),
+        };
+        let host = name.to_ascii_lowercase();
+        let reply = |code, ips: &[Ipv4Addr]| dns_response(packet, end, code, ips, cfg.ttl);
+        if class != 1
+            || !cfg
+                .domains
+                .iter()
+                .any(|d| host == *d || host.ends_with(&format!(".{}", d)))
+        {
+            return reply(5, &[]);
+        }
+        if qtype != 1 || !Path::new(&format!("/sys/class/net/{}", self.vpn_tun)).exists() {
+            return reply(0, &[]);
+        }
+        match query_dns_udp(
+            &host,
+            self.upstream,
+            Duration::from_millis(cfg.timeout_ms.max(1)),
+        ) {
+            Ok((code, ips)) => reply(code, &cfg.filter(ips)),
+            Err(_) => reply(2, &[]),
+        }
+    }
+
+    fn tcp(&self, mut stream: TcpStream, peer: IpAddr) -> io::Result<()> {
+        // A per-read timeout alone allows a slow sender to keep a slot indefinitely.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut read = |mut buf: &mut [u8]| -> io::Result<()> {
+            while !buf.is_empty() {
+                stream
+                    .set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
+                let n = stream.read(buf)?;
+                if n == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                buf = &mut buf[n..];
+            }
+            Ok(())
+        };
+        let mut size = [0; 2];
+        read(&mut size)?;
+        let mut packet = vec![0; u16::from_be_bytes(size) as usize];
+        read(&mut packet)?;
+        let reply = self.answer(&packet, peer);
+        let size = u16::try_from(reply.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        for mut buf in [&size.to_be_bytes()[..], &reply[..]] {
+            while !buf.is_empty() {
+                stream
+                    .set_write_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
+                let n = stream.write(buf)?;
+                if n == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                buf = &buf[n..];
+            }
+        }
+        Ok(())
+    }
+
+    fn spawn(self: &Arc<Self>, work: impl FnOnce(&Self) + Send + 'static) -> bool {
+        if self
+            .workers
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < self.cfg.max_workers).then_some(n + 1)
+            })
+            .is_err()
+        {
+            return false;
+        }
+        struct Slot(Arc<DnsService>);
+        impl Drop for Slot {
+            fn drop(&mut self) {
+                self.0.workers.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let slot = Slot(Arc::clone(self));
+        thread::Builder::new().spawn(move || work(&slot.0)).is_ok()
+    }
+}
+
+struct DnsFacade {
+    running: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+    upstream: SocketAddr,
+}
+
+impl DnsFacade {
+    fn start(cfg: &Config) -> io::Result<Self> {
+        let dns = &cfg.dns_facade;
+        let bind = (dns.bind.as_str(), dns.port);
+        let udp = Arc::new(UdpSocket::bind(bind)?);
+        let tcp = TcpListener::bind(udp.local_addr()?)?;
+        udp.set_write_timeout(Some(Duration::from_millis(100)))?;
+        udp.set_read_timeout(Some(Duration::from_millis(25)))?;
+        tcp.set_nonblocking(true)?;
+        let upstream = dns_endpoint(&dns.upstream_host, dns.upstream_port)?;
+        let service = Arc::new(DnsService {
+            cfg: dns.clone(),
+            upstream,
+            vpn_tun: cfg.vpn_tun.clone(),
+            workers: AtomicUsize::new(0),
+        });
+        let running = Arc::new(AtomicBool::new(true));
+        let active = Arc::clone(&running);
+        let handle = thread::Builder::new().spawn(move || {
+            let mut buf = [0; 65535];
+            while active.load(Ordering::SeqCst) {
+                for _ in 0..32 {
+                    let Ok((stream, peer)) = tcp.accept() else {
+                        break;
+                    };
+                    service.spawn(move |s| {
+                        let _ = s.tcp(stream, peer.ip());
+                    });
+                }
+                match udp.recv_from(&mut buf) {
+                    Ok((len, peer)) => {
+                        let socket = Arc::clone(&udp);
+                        let packet = buf[..len].to_vec();
+                        if !service.spawn(move |s| {
+                            let reply = s.answer(&packet, peer.ip());
+                            let _ = socket.send_to(&reply, peer);
+                        }) {
+                            let _ = udp.send_to(&dns_response(&buf[..len], 0, 2, &[], 0), peer);
+                        }
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::WouldBlock
+                                | io::ErrorKind::TimedOut
+                                | io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(err) => {
+                        eprintln!("DNS facade receive failed: {}", err);
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+        })?;
+        Ok(Self {
+            running,
+            handle,
+            upstream,
+        })
+    }
+
+    fn stop(self) {
+        self.running.store(false, Ordering::SeqCst);
+        let _ = self.handle.join();
+    }
 }
 
 struct SocksServer {
@@ -950,6 +1353,7 @@ struct Supervisor {
     cfg: Config,
     sdk: Option<Sdk>,
     socks: Option<SocksServer>,
+    dns_facade: Option<DnsFacade>,
     last_watchdog: Instant,
     last_keepalive: Instant,
     health_failures: u32,
@@ -963,12 +1367,12 @@ struct Supervisor {
 }
 
 impl Supervisor {
-    fn new() -> Result<Self, String> {
-        let cfg = Config::load();
-        Ok(Self {
+    fn new(cfg: Config) -> Result<Self, String> {
+        let supervisor = Self {
             cfg,
             sdk: None,
             socks: None,
+            dns_facade: None,
             last_watchdog: Instant::now(),
             last_keepalive: Instant::now(),
             health_failures: 0,
@@ -979,7 +1383,9 @@ impl Supervisor {
             keepalive_last_run: 0,
             keepalive_last_ok: 0,
             keepalive_last_error: String::new(),
-        })
+        };
+        supervisor.set_socks_gate(false)?;
+        Ok(supervisor)
     }
 
     fn sdk_mut(&mut self) -> Result<&mut Sdk, String> {
@@ -1022,7 +1428,7 @@ impl Supervisor {
     }
 
     fn reload_env_file(&mut self) {
-        self.cfg.load_env_file();
+        self.cfg.load_env_file(false);
     }
 
     fn data_plane_probe_enabled(&self) -> bool {
@@ -1042,6 +1448,7 @@ impl Supervisor {
     }
 
     fn mark_data_plane_failed(&mut self, err: &str) {
+        self.close_socks_gate();
         self.data_plane_healthy = false;
         self.data_plane_last_error = err.to_string();
         self.data_plane_last_checked = unix_time();
@@ -1063,7 +1470,6 @@ impl Supervisor {
 
     fn hard_reset_runtime(&mut self, reason: &str) {
         eprintln!("data-plane health hard reset: {}", reason);
-        self.write_socks_gate_state("closed");
         self.reset_socks_proxy();
         self.stop_xtunnel();
         self.stop_core();
@@ -1083,12 +1489,21 @@ impl Supervisor {
             return;
         }
         self.clear_pending_sms();
+        self.reset_socks_proxy();
         self.stop_xtunnel();
         self.stop_core();
-        self.reset_socks_proxy();
     }
 
     fn sdk_status(&mut self) -> Status {
+        let status = self.query_sdk_status();
+        if !status.connected {
+            self.close_socks_gate();
+            self.data_plane_healthy = false;
+        }
+        status
+    }
+
+    fn query_sdk_status(&mut self) -> Status {
         self.expire_pending_sms_if_needed();
         if !self.atrust_runtime_active() {
             return Status::idle(self.pending_sms());
@@ -1155,6 +1570,9 @@ impl Supervisor {
             return failed_json("aTrust SDK load failed", "sdk-load-failed", 0);
         }
         self.wait_for_core_ready();
+        if TERMINATE.load(Ordering::SeqCst) {
+            return failed_json("stopping", "shutdown", 0);
+        }
         let current = self.sdk_status();
         if current.connected {
             let _ = self.ensure_socks_proxy();
@@ -1211,6 +1629,9 @@ impl Supervisor {
         let mut last_code = 0;
         let mut last_next_auth = 0;
         for (index, candidate) in candidates.iter().enumerate() {
+            if TERMINATE.load(Ordering::SeqCst) {
+                return failed_json("stopping", "shutdown", 0);
+            }
             let candidate_c = match CString::new(candidate.as_str()) {
                 Ok(value) => value,
                 Err(_) => continue,
@@ -1273,15 +1694,10 @@ impl Supervisor {
                 let xtunnel = self.ensure_xtunnel_started();
                 let connected = self.wait_for_connected();
                 if connected.connected {
-                    self.clear_pending_sms();
-                    let socks = self.ensure_socks_proxy();
-                    if let Err(err) = self.refresh_socks_gate() {
-                        eprintln!(
-                            "data-plane health failed immediately after password login: {}",
-                            err
-                        );
-                    }
-                    self.signal_connected_hook();
+                    let socks = match self.finish_login(connected.sdk_code) {
+                        Ok(socks) => socks,
+                        Err(response) => return response,
+                    };
                     return format!(
                         "{{\"status\":\"connected\",\"message\":\"aTrust connected\",\"sdkCode\":{},\
                          \"connected\":true,\"pendingSms\":false,\"userStatus\":{},\"tunnelStatus\":{},\
@@ -1360,15 +1776,10 @@ impl Supervisor {
                 let xtunnel = self.ensure_xtunnel_started();
                 let connected = self.wait_for_connected();
                 if connected.connected {
-                    self.clear_pending_sms();
-                    let socks = self.ensure_socks_proxy();
-                    if let Err(err) = self.refresh_socks_gate() {
-                        eprintln!(
-                            "data-plane health failed immediately after SMS login: {}",
-                            err
-                        );
-                    }
-                    self.signal_connected_hook();
+                    let socks = match self.finish_login(sdk_code) {
+                        Ok(socks) => socks,
+                        Err(response) => return response,
+                    };
                     return format!(
                         "{{\"status\":\"connected\",\"message\":\"aTrust connected\",\"sdkCode\":{},\
                          \"connected\":true,\"pendingSms\":false,\"userStatus\":{},\"tunnelStatus\":{},\
@@ -1396,15 +1807,10 @@ impl Supervisor {
             let xtunnel = self.ensure_xtunnel_started();
             let connected = self.wait_for_connected();
             if connected.connected {
-                self.clear_pending_sms();
-                let socks = self.ensure_socks_proxy();
-                if let Err(err) = self.refresh_socks_gate() {
-                    eprintln!(
-                        "data-plane health failed immediately after SMS login: {}",
-                        err
-                    );
-                }
-                self.signal_connected_hook();
+                let socks = match self.finish_login(connected.sdk_code) {
+                    Ok(socks) => socks,
+                    Err(response) => return response,
+                };
                 return format!(
                     "{{\"status\":\"connected\",\"message\":\"aTrust connected\",\"sdkCode\":{},\
                      \"connected\":true,\"pendingSms\":false,\"userStatus\":{},\"tunnelStatus\":{},\
@@ -1439,7 +1845,21 @@ impl Supervisor {
         )
     }
 
+    fn finish_login(&mut self, sdk_code: i32) -> Result<&'static str, String> {
+        self.clear_pending_sms();
+        let socks = self.ensure_socks_proxy();
+        if let Err(err) = self.refresh_socks_gate() {
+            eprintln!("data-plane health failed immediately after login: {}", err);
+            if self.cfg.socks_gate_self_manage {
+                return Err(failed_json("SOCKS gate closed", "gate-closed", sdk_code));
+            }
+        }
+        self.signal_connected_hook();
+        Ok(socks)
+    }
+
     fn disconnect_json(&mut self) -> String {
+        self.close_socks_gate();
         let before = self.sdk_status();
         if !before.connected
             && !contains_process("aTrustAgent --plugin plugins/aTrustCore")
@@ -1475,6 +1895,9 @@ impl Supervisor {
             return failed_json("aTrust logout failed", "logout-failed", code);
         }
         for _ in 0..8 {
+            if TERMINATE.load(Ordering::SeqCst) {
+                break;
+            }
             let current = self.sdk_status();
             if !current.connected {
                 self.clear_pending_sms();
@@ -1513,9 +1936,8 @@ impl Supervisor {
                     eprintln!("data-plane health failed during status refresh: {}", err);
                 }
             }
-        } else if !status.connected {
-            self.data_plane_healthy = false;
         }
+        let gate_open = SOCKS_GATE_OPEN.load(Ordering::SeqCst);
         let probes_enabled = self.data_plane_probe_enabled();
         let data_plane_status = if !probes_enabled {
             "disabled"
@@ -1528,8 +1950,10 @@ impl Supervisor {
         } else {
             "unhealthy"
         };
-        let usable_connected = status.connected && data_plane_status != "unhealthy";
-        let lifecycle_status = if status.connected && data_plane_status == "unhealthy" {
+        let usable_connected = status.connected
+            && data_plane_status != "unhealthy"
+            && (gate_open || !env_flag_enabled("ATRUST_ENABLE_SOCKS_PROXY", true));
+        let lifecycle_status = if status.connected && !usable_connected {
             "degraded"
         } else if status.connected {
             "connected"
@@ -1551,6 +1975,8 @@ impl Supervisor {
              \"lastChecked\":{},\"lastOk\":{},\"failureCount\":{},\"lastError\":\"{}\"}},\
              \"keepAlive\":{{\"enabled\":{},\"intervalSeconds\":{},\"lastRun\":{},\
              \"lastOk\":{},\"lastError\":\"{}\"}},\
+             \"socksGate\":\"{}\",\
+             \"dnsFacade\":{{\"enabled\":{},\"running\":{},\"bind\":\"{}\",\"port\":{}}},\
              \"socks\":{{\"activeClients\":{},\"maxClients\":{},\
              \"handshakeTimeoutSeconds\":{},\"ioTimeoutSeconds\":{}}}}}",
             lifecycle_status,
@@ -1574,6 +2000,13 @@ impl Supervisor {
             self.keepalive_last_run,
             self.keepalive_last_ok,
             json_escape(&self.keepalive_last_error),
+            if gate_open { "open" } else { "closed" },
+            self.cfg.dns_facade.enabled(),
+            self.dns_facade
+                .as_ref()
+                .map_or(false, |dns| !dns.handle.is_finished()),
+            json_escape(&self.cfg.dns_facade.bind),
+            self.cfg.dns_facade.port,
             ACTIVE_SOCKS_CLIENTS.load(Ordering::SeqCst),
             self.cfg.socks_max_clients,
             self.cfg.socks_handshake_timeout_seconds,
@@ -1582,6 +2015,9 @@ impl Supervisor {
     }
 
     fn ensure_core_started(&self) -> &'static str {
+        if TERMINATE.load(Ordering::SeqCst) {
+            return "failed";
+        }
         if !env_flag_enabled("ATRUST_ON_DEMAND_CORE", true) {
             return "disabled";
         }
@@ -1603,10 +2039,7 @@ impl Supervisor {
             .stderr(open_log(DEFAULT_CORE_AGENT_LOG))
             .env("FAKE_LOGIN", "sangfor")
             .env("LD_PRELOAD", child_ld_preload())
-            .env(
-                "LD_LIBRARY_PATH",
-                format!("{}:{}", self.cfg.vpn_root, self.cfg.vpn_bin),
-            );
+            .env("LD_LIBRARY_PATH", self.cfg.library_path());
         unsafe {
             cmd.pre_exec(|| {
                 setsid();
@@ -1617,6 +2050,9 @@ impl Supervisor {
             return "failed";
         }
         for _ in 0..20 {
+            if TERMINATE.load(Ordering::SeqCst) {
+                return "failed";
+            }
             if contains_process("aTrustAgent --plugin plugins/aTrustCore") {
                 return "started";
             }
@@ -1637,6 +2073,9 @@ impl Supervisor {
     }
 
     fn ensure_xtunnel_started(&self) -> &'static str {
+        if TERMINATE.load(Ordering::SeqCst) {
+            return "failed";
+        }
         if !env_flag_enabled("ATRUST_ON_DEMAND_XTUNNEL", true) {
             return "disabled";
         }
@@ -1649,15 +2088,18 @@ impl Supervisor {
         }
         let null = open_null();
         let mut cmd = Command::new(xtunnel);
+        if !self.cfg.xtunnel_gomemlimit.is_empty() {
+            cmd.env("GOMEMLIMIT", &self.cfg.xtunnel_gomemlimit);
+        }
+        if !self.cfg.xtunnel_gogc.is_empty() {
+            cmd.env("GOGC", &self.cfg.xtunnel_gogc);
+        }
         cmd.stdin(null)
             .stdout(open_log("/root/.atrust-lite/xtunnel.log"))
             .stderr(open_log("/root/.atrust-lite/xtunnel.log"))
             .env("FAKE_LOGIN", "sangfor")
             .env("LD_PRELOAD", child_ld_preload())
-            .env(
-                "LD_LIBRARY_PATH",
-                format!("{}:{}", self.cfg.vpn_root, self.cfg.vpn_bin),
-            );
+            .env("LD_LIBRARY_PATH", self.cfg.library_path());
         unsafe {
             cmd.pre_exec(|| {
                 setsid();
@@ -1668,6 +2110,9 @@ impl Supervisor {
             return "failed";
         }
         for _ in 0..10 {
+            if TERMINATE.load(Ordering::SeqCst) {
+                return "failed";
+            }
             if contains_process("aTrustXtunnel-64") {
                 return "started";
             }
@@ -1689,7 +2134,7 @@ impl Supervisor {
 
     fn ensure_socks_proxy(&mut self) -> &'static str {
         if !env_flag_enabled("ATRUST_ENABLE_SOCKS_PROXY", true) {
-            self.write_socks_gate_state("closed");
+            self.close_socks_gate();
             return "disabled";
         }
         if self
@@ -1712,7 +2157,7 @@ impl Supervisor {
         ) {
             Ok(socks) => self.socks = Some(socks),
             Err(_) => {
-                self.write_socks_gate_state("closed");
+                self.close_socks_gate();
                 return "failed";
             }
         }
@@ -1720,52 +2165,114 @@ impl Supervisor {
     }
 
     fn refresh_socks_gate(&mut self) -> Result<(), String> {
+        ensure_socks_fallback_dns_allow(&self.cfg.socks_dns_fallback());
         let socks = self.ensure_socks_proxy();
         if matches!(socks, "disabled" | "failed") {
-            self.write_socks_gate_state("closed");
             return Err(format!("embedded SOCKS is {}", socks));
         }
-        if !self.data_plane_probe_enabled() {
-            self.write_socks_gate_state("open");
-            return Ok(());
+        if self.data_plane_probe_enabled() {
+            self.check_and_record_data_plane()?;
         }
-        match self.check_and_record_data_plane() {
-            Ok(()) => {
-                self.write_socks_gate_state("open");
-                Ok(())
-            }
-            Err(err) => {
-                self.write_socks_gate_state("closed");
-                Err(err)
-            }
+        self.set_socks_gate(true)
+    }
+
+    fn close_socks_gate(&self) {
+        if let Err(err) = self.set_socks_gate(false) {
+            eprintln!("SOCKS gate close failed: {}", err);
         }
     }
 
+    fn set_socks_gate(&self, open: bool) -> Result<(), String> {
+        if open {
+            let result = self.sync_socks_rule(true).and_then(|_| {
+                if TERMINATE.load(Ordering::SeqCst) {
+                    return Err("supervisor is stopping".into());
+                }
+                self.write_socks_gate_state("open")
+            });
+            if let Err(err) = result {
+                self.close_socks_gate();
+                return Err(err);
+            }
+            SOCKS_GATE_OPEN.store(true, Ordering::SeqCst);
+            Ok(())
+        } else {
+            SOCKS_GATE_OPEN.store(false, Ordering::SeqCst);
+            let rule = self.sync_socks_rule(false);
+            let state = self.write_socks_gate_state("closed");
+            rule.and(state)
+        }
+    }
+
+    fn sync_socks_rule(&self, open: bool) -> Result<(), String> {
+        if !self.cfg.socks_gate_self_manage {
+            return Ok(());
+        }
+        let port = self.cfg.socks_port.to_string();
+        let rule = [
+            "!",
+            "-i",
+            "lo",
+            "-p",
+            "tcp",
+            "-m",
+            "tcp",
+            "--dport",
+            &port,
+            "-j",
+            "REJECT",
+            "--reject-with",
+            "tcp-reset",
+        ];
+        let run = |op: &str| {
+            Command::new("iptables")
+                .args([op, "INPUT"])
+                .args(rule)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .ok()
+                .and_then(|s| s.code())
+        };
+        // Remove duplicates, but never mistake a failed check for an absent rule.
+        for _ in 0..64 {
+            match run("-C") {
+                Some(0) if !open => return Ok(()),
+                Some(0) if run("-D") == Some(0) => continue,
+                Some(1) if open && command_ok("iptables", &["-S", "INPUT"]) => return Ok(()),
+                Some(1) if !open && run("-I") == Some(0) => continue,
+                _ => break,
+            }
+        }
+        Err(format!(
+            "cannot enforce SOCKS INPUT rule for port {} (open={})",
+            port, open
+        ))
+    }
+
     fn reset_socks_proxy(&mut self) -> &'static str {
+        self.close_socks_gate();
         let had_socks = self.socks.is_some();
         if let Some(mut socks) = self.socks.take() {
             socks.stop();
         }
         kill_matching_processes("/opt/atrust-lite/microsocks");
         kill_matching_processes("/usr/bin/microsocks");
-        self.write_socks_gate_state("closed");
         if had_socks {
             "stopped"
         } else {
-            self.write_socks_gate_state("closed");
             "not-running"
         }
     }
 
-    fn write_socks_gate_state(&self, state: &str) {
-        if self.cfg.socks_gate_state_file.is_empty() {
-            return;
-        }
-        if fs::read_to_string(&self.cfg.socks_gate_state_file)
-            .map(|current| current.trim().eq_ignore_ascii_case(state))
-            .unwrap_or(false)
+    fn write_socks_gate_state(&self, state: &str) -> Result<(), String> {
+        if self.cfg.socks_gate_state_file.is_empty()
+            || fs::read_to_string(&self.cfg.socks_gate_state_file)
+                .map(|current| current.trim() == state)
+                .unwrap_or(false)
         {
-            return;
+            return Ok(());
         }
         if let Some(parent) = Path::new(&self.cfg.socks_gate_state_file).parent() {
             let _ = fs::create_dir_all(parent);
@@ -1775,9 +2282,9 @@ impl Supervisor {
             self.cfg.socks_gate_state_file,
             std::process::id()
         );
-        if fs::write(&tmp, format!("{}\n", state)).is_ok() {
-            let _ = fs::rename(tmp, &self.cfg.socks_gate_state_file);
-        }
+        fs::write(&tmp, format!("{}\n", state))
+            .and_then(|_| fs::rename(tmp, &self.cfg.socks_gate_state_file))
+            .map_err(|err| format!("write SOCKS gate state: {}", err))
     }
 
     fn signal_connected_hook(&self) {
@@ -1798,6 +2305,9 @@ impl Supervisor {
 
     fn wait_for_connected(&mut self) -> Status {
         for _ in 0..12 {
+            if TERMINATE.load(Ordering::SeqCst) {
+                return Status::idle(false);
+            }
             let current = self.sdk_status();
             if current.connected {
                 dedupe_atrust_dns_rule();
@@ -1814,6 +2324,9 @@ impl Supervisor {
 
     fn wait_for_core_ready(&mut self) {
         for _ in 0..8 {
+            if TERMINATE.load(Ordering::SeqCst) {
+                return;
+            }
             let current = self.sdk_status();
             if current.sdk_code == 0 && (current.user_status != 0 || current.tunnel_status != 0) {
                 return;
@@ -1849,14 +2362,12 @@ impl Supervisor {
                         );
                     }
                     self.health_failures = 0;
-                    self.write_socks_gate_state("open");
                     if let Err(err) = self.keepalive_tick_if_due() {
                         eprintln!("keepalive request failed: {}", err);
                     }
                 }
                 Err(err) => {
                     self.health_failures = self.health_failures.saturating_add(1);
-                    self.write_socks_gate_state("closed");
                     eprintln!(
                         "data-plane health failed ({}/{}): {}",
                         self.health_failures, self.cfg.health_failure_threshold, err
@@ -1870,7 +2381,6 @@ impl Supervisor {
         }
         self.health_failures = 0;
         if status.pending_sms {
-            self.write_socks_gate_state("closed");
             return;
         }
         if self.socks.is_some()
@@ -1931,6 +2441,9 @@ impl Supervisor {
         let urls = self.cfg.keepalive_urls();
         let mut failures = Vec::new();
         for url in urls {
+            if TERMINATE.load(Ordering::SeqCst) {
+                return Err("supervisor is stopping".to_string());
+            }
             match self.run_keepalive_request(&url) {
                 Ok(()) => return Ok(()),
                 Err(err) => failures.push(format!("{} ({})", url, err)),
@@ -1966,19 +2479,21 @@ impl Supervisor {
             "data-plane health exceeded threshold; resetting xtunnel and socks: {}",
             reason
         );
-        self.write_socks_gate_state("closed");
         self.reset_socks_proxy();
         self.stop_xtunnel();
-        thread::sleep(Duration::from_secs(2));
+        for _ in 0..4 {
+            if TERMINATE.load(Ordering::SeqCst) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
         let xtunnel = self.ensure_xtunnel_started();
         let status = self.wait_for_connected();
         if status.connected {
             let socks = self.ensure_socks_proxy();
-            self.write_socks_gate_state("closed");
-            match self.check_and_record_data_plane() {
+            match self.refresh_socks_gate() {
                 Ok(()) => {
                     self.health_failures = 0;
-                    self.write_socks_gate_state("open");
                     eprintln!(
                         "data-plane health recovered after xtunnel reset ({}, socks {})",
                         xtunnel, socks
@@ -1986,7 +2501,6 @@ impl Supervisor {
                 }
                 Err(err) => {
                     self.health_failures = 0;
-                    self.write_socks_gate_state("closed");
                     eprintln!(
                         "data-plane health is still unhealthy after xtunnel reset ({}, socks {}); preserving SDK session: {}",
                         xtunnel, socks, err
@@ -1995,7 +2509,7 @@ impl Supervisor {
             }
         } else {
             self.health_failures = 0;
-            self.write_socks_gate_state("closed");
+            self.close_socks_gate();
             self.stop_xtunnel();
             eprintln!(
                 "SDK is disconnected after xtunnel reset ({}); leaving session cleanup to the disconnected-state watchdog",
@@ -2005,31 +2519,17 @@ impl Supervisor {
     }
 
     fn probe_atrust_dns(&self, host: &str) -> Result<(), String> {
-        if !Path::new(&self.cfg.health_dns_query_bin).exists() {
-            return Err(format!(
-                "DNS probe binary missing: {}",
-                self.cfg.health_dns_query_bin
-            ));
+        let upstream = dns_endpoint(
+            &self.cfg.health_dns_upstream_host,
+            self.cfg.health_dns_upstream_port,
+        )
+        .map_err(|err| format!("DNS probe upstream: {}", err))?;
+        let timeout = Duration::from_secs(self.cfg.health_probe_timeout_seconds.max(1));
+        let (rcode, addresses) = query_dns_udp(host, upstream, timeout)?;
+        if rcode != 0 {
+            return Err(format!("DNS probe returned rcode {}", rcode));
         }
-        let upstream_port = self.cfg.health_dns_upstream_port.to_string();
-        let timeout = self.cfg.health_probe_timeout_seconds.max(1).to_string();
-        let output = Command::new(&self.cfg.health_dns_query_bin)
-            .arg(host)
-            .arg(&self.cfg.health_dns_upstream_host)
-            .arg(upstream_port)
-            .arg(timeout)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .map_err(|err| format!("DNS probe failed to start: {}", err))?;
-        if !output.status.success() {
-            return Err(format!(
-                "DNS probe for {} exited with {}",
-                host, output.status
-            ));
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        if !contains_ipv4_literal(&stdout) {
+        if addresses.is_empty() {
             return Err(format!("DNS probe for {} returned no IPv4 address", host));
         }
         Ok(())
@@ -2140,7 +2640,28 @@ impl Supervisor {
                 return 1;
             }
         };
-        let _ = listener.set_nonblocking(true);
+        if let Err(err) = listener.set_nonblocking(true) {
+            eprintln!("helper nonblocking mode failed: {}", err);
+            return 1;
+        }
+        if self.cfg.dns_facade.self_redirect {
+            clear_dns_redirect();
+        }
+        if self.cfg.dns_facade.enabled() {
+            match DnsFacade::start(&self.cfg) {
+                Ok(facade) => {
+                    if let Some(ip) = self
+                        .cfg
+                        .dns_facade
+                        .redirect_ip(&self.cfg.primary_dns, facade.upstream)
+                    {
+                        install_dns_redirect(ip, self.cfg.dns_facade.port);
+                    }
+                    self.dns_facade = Some(facade);
+                }
+                Err(err) => eprintln!("DNS facade unavailable: {}", err),
+            }
+        }
         eprintln!("atrust lite supervisor listening on {}", bind);
         while !TERMINATE.load(Ordering::SeqCst) {
             self.expire_pending_sms_if_needed();
@@ -2169,8 +2690,18 @@ impl Supervisor {
     fn handle_client(&mut self, mut stream: TcpStream) {
         let mut request = Vec::new();
         let mut buf = [0u8; 4096];
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        if stream
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .is_err()
+        {
+            return;
+        }
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
         loop {
+            if TERMINATE.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                return;
+            }
             match stream.read(&mut buf) {
                 Ok(0) => return,
                 Ok(n) => {
@@ -2186,23 +2717,37 @@ impl Supervisor {
                         return;
                     }
                 }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::TimedOut
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue
+                }
                 Err(_) => return,
             }
+        }
+        if TERMINATE.load(Ordering::SeqCst) {
+            return;
         }
         let text = String::from_utf8_lossy(&request);
         let mut first = text.lines().next().unwrap_or("").split_whitespace();
         let method = first.next().unwrap_or("");
         let path = first.next().unwrap_or("");
-        if path == "/healthz" && method == "GET" {
+        if path == "/healthz" && method == "GET" && !self.cfg.helper_require_token {
             send_response(&mut stream, 200, "{\"status\":\"ok\"}");
             return;
         }
         self.reload_env_file();
-        if !authorized(&text, &self.cfg.token) {
+        if !authorized(&text, &self.cfg.token, self.cfg.helper_require_token) {
             send_response(&mut stream, 401, "{\"error\":\"unauthorized\"}");
             return;
         }
         let response = match (method, path) {
+            ("GET", "/healthz") => "{\"status\":\"ok\"}".into(),
             ("GET", "/status") => {
                 let status = self.sdk_status();
                 self.status_json(&status)
@@ -2224,27 +2769,56 @@ impl Supervisor {
 
     fn cleanup(&mut self) {
         self.reset_socks_proxy();
-        kill_matching_processes("aTrustAgent --plugin plugins/aTrustCore");
-        kill_matching_processes("aTrustAgent --plugin plugin-daemon");
-        kill_matching_processes("aTrustXtunnel-64");
+        if let Some(dns) = self.dns_facade.take() {
+            dns.stop();
+        }
+        if self.cfg.dns_facade.self_redirect {
+            clear_dns_redirect();
+        }
+        let children = || {
+            ["aTrustXtunnel-64", "aTrustAgent"]
+                .into_iter()
+                .flat_map(|name| process_ids_matching(name, true))
+        };
+        for pid in children() {
+            unsafe {
+                kill(pid, SIGTERM);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            reap_children();
+            if children().next().is_none() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        for pid in children() {
+            unsafe {
+                kill(pid, SIGKILL);
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+        reap_children();
     }
 }
 
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mode = args.get(1).map(|s| s.as_str()).unwrap_or("run");
-    if mode == "run" {
+    if matches!(mode, "run" | "serve") {
         unsafe {
             signal(SIGTERM, handle_signal);
             signal(SIGINT, handle_signal);
         }
     }
 
+    let cfg = Config::load();
     if mode == "run" {
-        configure_runtime_from_env();
+        configure_runtime_from_env(&cfg);
     }
 
-    let mut supervisor = match Supervisor::new() {
+    let mut supervisor = match Supervisor::new(cfg) {
         Ok(supervisor) => supervisor,
         Err(err) => {
             eprintln!("{}", err);
@@ -2275,55 +2849,100 @@ fn main() {
     std::process::exit(exit_code);
 }
 
-fn configure_runtime_from_env() {
-    let state_dir = env_value("ATRUST_STATE_DIR", DEFAULT_STATE_DIR);
-    let _ = fs::create_dir_all(&state_dir);
+fn configure_runtime_from_env(cfg: &Config) {
+    let _ = fs::create_dir_all(env_value("ATRUST_STATE_DIR", DEFAULT_STATE_DIR));
     let _ = fs::create_dir_all("/run");
-    let state_env = format!("{}/helper.env", state_dir);
-    env::set_var(
-        "ATRUST_HELPER_ENV_FILE",
-        env_value("ATRUST_HELPER_ENV_FILE", &state_env),
-    );
-    env::set_var(
-        "ATRUST_CONNECTED_SIGNAL_FILE",
-        env_value(
-            "ATRUST_CONNECTED_SIGNAL_FILE",
-            &format!("{}/connected.request", state_dir),
-        ),
-    );
-    env::set_var(
-        "ATRUST_SOCKS_GATE_STATE_FILE",
-        env_value(
-            "ATRUST_SOCKS_GATE_STATE_FILE",
-            &format!("{}/socks-gate.state", state_dir),
-        ),
-    );
+    env::set_var("ATRUST_HELPER_ENV_FILE", &cfg.helper_env_file);
+    env::set_var("ATRUST_CONNECTED_SIGNAL_FILE", &cfg.connected_signal_file);
+    env::set_var("ATRUST_SOCKS_GATE_STATE_FILE", &cfg.socks_gate_state_file);
+    env::set_var("VPN_TUN", &cfg.vpn_tun);
     env::set_var("SANGFOR_ROOT", "/usr/share/sangfor");
-    env::set_var("VPN_ROOT", DEFAULT_VPN_ROOT);
-    env::set_var("VPN_RESOURCES", "/usr/share/sangfor/aTrust/resources");
-    env::set_var("VPN_BIN", DEFAULT_VPN_BIN);
-    env::set_var("VPN_CONF", "/usr/share/sangfor/aTrust/resources/conf");
+    env::set_var("VPN_ROOT", &cfg.vpn_root);
+    env::set_var("VPN_RESOURCES", format!("{}/resources", cfg.vpn_root));
+    env::set_var("VPN_BIN", &cfg.vpn_bin);
+    env::set_var("VPN_CONF", format!("{}/resources/conf", cfg.vpn_root));
     let current_ld = env::var("LD_LIBRARY_PATH").unwrap_or_default();
-    env::set_var(
-        "LD_LIBRARY_PATH",
-        if current_ld.is_empty() {
-            format!("{}:{}", DEFAULT_VPN_ROOT, DEFAULT_VPN_BIN)
-        } else {
-            format!("{}:{}:{}", DEFAULT_VPN_ROOT, DEFAULT_VPN_BIN, current_ld)
-        },
-    );
+    let mut library_path = cfg.library_path();
+    if !current_ld.is_empty() && current_ld != library_path {
+        library_path.push(':');
+        library_path.push_str(&current_ld);
+    }
+    env::set_var("LD_LIBRARY_PATH", library_path);
 
-    configure_resolver_from_env();
+    configure_resolver_from_env(cfg);
     configure_hosts_from_env();
-    configure_vpn_iptables_for_tun(&env_value("VPN_TUN", "utun7"));
+    let detect = "/usr/local/bin/detect-iptables.sh";
+    if env_flag_enabled("ATRUST_AUTO_DETECT_IPTABLES", false) && Path::new(detect).exists() {
+        if !command_ok(detect, &[]) {
+            eprintln!("iptables auto-detection failed");
+        }
+    }
+    configure_vpn_iptables_for_tun(&cfg.vpn_tun);
+    ensure_socks_fallback_dns_allow(&cfg.socks_dns_fallback());
 }
 
-fn configure_resolver_from_env() {
-    let primary = env_value("ATRUST_BOOTSTRAP_DNS_PRIMARY", "223.5.5.5");
-    let secondary = env_value("ATRUST_BOOTSTRAP_DNS_SECONDARY", "119.29.29.29");
+fn clear_dns_redirect() {
+    if let Some(rules) = command_output("iptables", &["-t", "nat", "-S", "OUTPUT"]) {
+        for line in rules
+            .lines()
+            .filter(|l| l.starts_with("-A OUTPUT ") && l.ends_with(" -j ATRUST_DNS_FACADE"))
+        {
+            let mut args = vec!["-t", "nat", "-D"];
+            args.extend(line.split_whitespace().skip(1));
+            command_ok("iptables", &args);
+        }
+    }
+    command_ok("iptables", &["-t", "nat", "-F", "ATRUST_DNS_FACADE"]);
+}
+
+fn install_dns_redirect(ip: Ipv4Addr, port: u16) {
+    const CHAIN: &str = "ATRUST_DNS_FACADE";
+    command_ok("iptables", &["-t", "nat", "-N", CHAIN]);
+    for protocol in ["udp", "tcp"] {
+        if !command_ok(
+            "iptables",
+            &[
+                "-t",
+                "nat",
+                "-A",
+                CHAIN,
+                "-p",
+                protocol,
+                "--dport",
+                "53",
+                "-j",
+                "DNAT",
+                "--to-destination",
+                &format!("{}:{}", ip, port),
+            ],
+        ) {
+            eprintln!("cannot install DNS facade DNAT for {}", protocol);
+            clear_dns_redirect();
+            return;
+        }
+    }
+    if !command_ok(
+        "iptables",
+        &[
+            "-t",
+            "nat",
+            "-I",
+            "OUTPUT",
+            "1",
+            "-d",
+            &format!("{}/32", ip),
+            "-j",
+            CHAIN,
+        ],
+    ) {
+        eprintln!("cannot install DNS facade OUTPUT jump");
+    }
+}
+
+fn configure_resolver_from_env(cfg: &Config) {
     let content = format!(
         "nameserver {}\nnameserver {}\noptions ndots:1 timeout:1 attempts:1\n",
-        primary, secondary
+        cfg.primary_dns, cfg.secondary_dns
     );
     let _ = fs::write("/etc/resolv.conf", content);
 }
@@ -2444,6 +3063,32 @@ fn dedupe_atrust_dns_rule() {
     command_ok("iptables", &["-I", "OUTPUT", "1", "-j", "ATRUST_BLOCK_DNS"]);
 }
 
+fn ensure_socks_fallback_dns_allow(fallback: &SocksDnsFallback) {
+    let Some((ip, port)) = fallback.ipv4_endpoint() else {
+        return;
+    };
+    let dst = format!("{}/32", ip);
+    let port_str = port.to_string();
+    let rule = [
+        "-d",
+        dst.as_str(),
+        "-p",
+        "tcp",
+        "-m",
+        "tcp",
+        "--dport",
+        port_str.as_str(),
+        "-j",
+        "ACCEPT",
+    ];
+    let mut del = vec!["-D", "OUTPUT"];
+    del.extend_from_slice(&rule);
+    while command_ok("iptables", &del) {}
+    let mut ins = vec!["-I", "OUTPUT", "1"];
+    ins.extend_from_slice(&rule);
+    command_ok("iptables", &ins);
+}
+
 fn env_value(name: &str, fallback: &str) -> String {
     env::var(name)
         .ok()
@@ -2493,12 +3138,6 @@ fn json_bool(value: bool) -> &'static str {
     } else {
         "false"
     }
-}
-
-fn contains_ipv4_literal(value: &str) -> bool {
-    value
-        .split(|ch: char| !(ch.is_ascii_digit() || ch == '.'))
-        .any(|part| part.parse::<Ipv4Addr>().is_ok())
 }
 
 fn dl_error() -> String {
@@ -2586,7 +3225,11 @@ fn process_ids_matching(needle: &str, skip_self: bool) -> impl Iterator<Item = i
             }
         }
         let cmdline = String::from_utf8_lossy(&cmdline);
-        if cmdline.contains(needle) {
+        let executable = cmdline.split_whitespace().next()?;
+        let expected = needle.split_whitespace().next()?;
+        if Path::new(executable).file_name() == Path::new(expected).file_name()
+            && cmdline.contains(needle)
+        {
             Some(pid)
         } else {
             None
@@ -2630,11 +3273,16 @@ fn socks_accept_loop(
 ) {
     let mut last_capacity_log = None;
     let mut rejected_since_log = 0usize;
-    while running.load(Ordering::SeqCst) {
+    while running.load(Ordering::SeqCst) && !TERMINATE.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, peer)) => {
-                if !running.load(Ordering::SeqCst) {
+                if !running.load(Ordering::SeqCst) || TERMINATE.load(Ordering::SeqCst) {
                     break;
+                }
+                let peer_is_loopback = peer.ip().is_loopback();
+                if !peer_is_loopback && !SOCKS_GATE_OPEN.load(Ordering::SeqCst) {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    continue;
                 }
                 let active = ACTIVE_SOCKS_CLIENTS.fetch_add(1, Ordering::SeqCst);
                 if !socks_client_allowed(active, max_clients, peer.ip().is_loopback()) {
@@ -2655,15 +3303,17 @@ fn socks_accept_loop(
                     continue;
                 }
                 let dns_fallback = Arc::clone(&dns_fallback);
+                let running = Arc::clone(&running);
                 thread::spawn(move || {
                     let _active = ActiveSocksClient;
                     if let Err(err) = handle_socks_client(
                         stream,
+                        running,
+                        peer_is_loopback,
                         handshake_timeout_seconds,
                         io_timeout_seconds,
                         &dns_fallback,
-                    )
-                    {
+                    ) {
                         eprintln!("socks client failed: {}", err);
                     }
                 });
@@ -2685,6 +3335,8 @@ fn socks_client_allowed(active: usize, max_clients: usize, loopback: bool) -> bo
 
 fn handle_socks_client(
     mut client: TcpStream,
+    running: Arc<AtomicBool>,
+    peer_is_loopback: bool,
     handshake_timeout_seconds: u64,
     io_timeout_seconds: u64,
     dns_fallback: &SocksDnsFallback,
@@ -2750,10 +3402,17 @@ fn handle_socks_client(
     client.read_exact(&mut port_raw)?;
     let port = u16::from_be_bytes(port_raw);
 
-    let remote = match connect_target(&host, port, dns_fallback) {
+    if TERMINATE.load(Ordering::SeqCst)
+        || !running.load(Ordering::SeqCst)
+        || (!peer_is_loopback && !SOCKS_GATE_OPEN.load(Ordering::SeqCst))
+    {
+        return write_socks_reply(&mut client, 0x02);
+    }
+    let remote = match connect_target(&host, port, dns_fallback, &running, peer_is_loopback) {
         Ok(remote) => remote,
         Err(err) => {
             let code = match err.kind() {
+                io::ErrorKind::PermissionDenied => 0x02,
                 io::ErrorKind::ConnectionRefused => 0x05,
                 io::ErrorKind::TimedOut => 0x06,
                 io::ErrorKind::NotFound | io::ErrorKind::AddrNotAvailable => 0x04,
@@ -2763,6 +3422,13 @@ fn handle_socks_client(
             return Err(err);
         }
     };
+    if TERMINATE.load(Ordering::SeqCst)
+        || !running.load(Ordering::SeqCst)
+        || (!peer_is_loopback && !SOCKS_GATE_OPEN.load(Ordering::SeqCst))
+    {
+        let _ = remote.shutdown(Shutdown::Both);
+        return write_socks_reply(&mut client, 0x02);
+    }
     write_socks_reply(&mut client, 0x00)?;
     relay_tcp(client, remote, io_timeout)
 }
@@ -2771,6 +3437,8 @@ fn connect_target(
     host: &str,
     port: u16,
     dns_fallback: &SocksDnsFallback,
+    running: &AtomicBool,
+    peer_is_loopback: bool,
 ) -> io::Result<TcpStream> {
     let timeout = Duration::from_secs(
         env::var("ATRUST_SOCKS_CONNECT_TIMEOUT_SECONDS")
@@ -2782,7 +3450,10 @@ fn connect_target(
     let mut addresses = match (host, port).to_socket_addrs() {
         Ok(addresses) => addresses.collect::<Vec<_>>(),
         Err(_) if dns_fallback.matches(host) => {
-            eprintln!("socks DNS returned no address for {}; trying fallback", host);
+            eprintln!(
+                "socks DNS returned no address for {}; trying fallback",
+                host
+            );
             let resolved = dns_fallback.resolve_ipv4(host)?;
             eprintln!(
                 "socks fallback DNS resolved {} to {}",
@@ -2801,7 +3472,10 @@ fn connect_target(
         Err(err) => return Err(err),
     };
     if addresses.is_empty() && dns_fallback.matches(host) {
-        eprintln!("socks DNS returned no address for {}; trying fallback", host);
+        eprintln!(
+            "socks DNS returned no address for {}; trying fallback",
+            host
+        );
         addresses = dns_fallback
             .resolve_ipv4(host)?
             .into_iter()
@@ -2810,6 +3484,15 @@ fn connect_target(
     }
     let mut last_err = None;
     for address in addresses {
+        if TERMINATE.load(Ordering::SeqCst)
+            || !running.load(Ordering::SeqCst)
+            || (!peer_is_loopback && !SOCKS_GATE_OPEN.load(Ordering::SeqCst))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "SOCKS gate closed before target connect",
+            ));
+        }
         match TcpStream::connect_timeout(&address, timeout) {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
@@ -2997,12 +3680,16 @@ fn child_ld_preload() -> String {
     }
 }
 
+fn flag_enabled(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "" | "0" | "false" | "no" | "off"
+    )
+}
+
 fn env_flag_enabled(name: &str, fallback: bool) -> bool {
     match env::var(name) {
-        Ok(value) if !value.is_empty() => !matches!(
-            value.to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        ),
+        Ok(value) if !value.is_empty() => flag_enabled(&value),
         _ => fallback,
     }
 }
@@ -3014,11 +3701,11 @@ fn unix_time() -> u64 {
         .as_secs()
 }
 
-fn authorized(request: &str, token: &str) -> bool {
-    if token.is_empty() {
-        return true;
+fn authorized(request: &str, token: &str, helper_require_token: bool) -> bool {
+    if token.trim().is_empty() {
+        return !helper_require_token;
     }
-    for line in request.lines() {
+    for line in request.lines().take_while(|line| !line.is_empty()) {
         let (name, value) = match line.split_once(':') {
             Some(pair) => pair,
             None => continue,
@@ -3167,10 +3854,238 @@ fn reap_children() {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        build_dns_a_query, parse_dns_a_response, parse_keepalive_target, socks_client_allowed,
-        validate_http_response, SocksDnsFallback,
-    };
+    use super::*;
+
+    fn test_dns() -> DnsService {
+        let mut cfg = DnsFacadeConfig::load();
+        cfg.set(
+            "ATRUST_DNS_FACADE_DOMAINS",
+            "Example.TEST., other.test\nthird.test".into(),
+        );
+        cfg.set("ATRUST_DNS_FACADE_ALLOWED_CLIENTS", "127.0.0.1".into());
+        cfg.allow_fake_ip = false;
+        cfg.max_workers = 1;
+        cfg.port = 5354;
+        DnsService {
+            cfg,
+            vpn_tun: "nonexistent-test-tunnel".into(),
+            upstream: SocketAddr::from((Ipv4Addr::LOCALHOST, 53)),
+            workers: AtomicUsize::new(0),
+        }
+    }
+
+    #[test]
+    fn facade_restricts_clients_domains_classes_and_types() {
+        let dns = test_dns();
+        let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let query = build_dns_a_query("App.EXAMPLE.test.", 7).unwrap();
+        assert_eq!(
+            dns.answer(&query, IpAddr::V4(Ipv4Addr::UNSPECIFIED))[3] & 15,
+            5
+        );
+        let check = |packet: &[u8], code| {
+            let reply = dns.answer(packet, local);
+            assert_eq!(reply[3] & 15, code);
+            assert_eq!(dns_u16(&reply, 6).unwrap(), 0);
+        };
+        check(&query, 0); // idle tunnel: no query to the upstream
+        check(&build_dns_a_query("notexample.test", 8).unwrap(), 5);
+        check(&build_dns_a_query("third.test", 8).unwrap(), 0);
+        let mut other = query.clone();
+        let len = other.len();
+        other[len - 3] = 28;
+        check(&other, 0);
+        other[len - 1] = 3;
+        check(&other, 5);
+        check(&[], 1);
+        check(&query[..len - 1], 1);
+        other[12..14].copy_from_slice(&[0xc0, 12]);
+        check(&other, 1);
+    }
+
+    #[test]
+    fn facade_serves_udp_and_framed_tcp_while_idle() {
+        let mut cfg = Config::load();
+        let service = test_dns();
+        cfg.vpn_tun = service.vpn_tun;
+        cfg.dns_facade = service.cfg;
+        cfg.dns_facade.bind = Ipv4Addr::LOCALHOST.to_string();
+        cfg.dns_facade.upstream_host = Ipv4Addr::LOCALHOST.to_string();
+        cfg.dns_facade.max_workers = 2;
+        let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        cfg.dns_facade.port = addr.port();
+        let facade = DnsFacade::start(&cfg).unwrap();
+        let timeout = Duration::from_secs(2);
+        assert_eq!(
+            query_dns_udp("example.test", addr, timeout).unwrap(),
+            (0, vec![])
+        );
+        let mut client = TcpStream::connect_timeout(&addr, timeout).unwrap();
+        client.set_read_timeout(Some(timeout)).unwrap();
+        let query = build_dns_a_query("example.test", 3).unwrap();
+        client
+            .write_all(&(query.len() as u16).to_be_bytes())
+            .unwrap();
+        client.write_all(&query).unwrap();
+        let mut len = [0; 2];
+        client.read_exact(&mut len).unwrap();
+        let mut reply = vec![0; u16::from_be_bytes(len) as usize];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(
+            parse_dns_reply(&reply, 3, "example.test").unwrap(),
+            (0, vec![])
+        );
+        facade.stop();
+    }
+
+    #[test]
+    fn reload_does_not_reconfigure_bound_listeners_or_auth_policy() {
+        let path = env::temp_dir().join(format!("atrust-config-test-{}", std::process::id()));
+        let mut cfg = Config::load();
+        cfg.helper_env_file = path.to_str().unwrap().into();
+        cfg.helper_require_token = true;
+        cfg.socks_port = 1080;
+        cfg.port = 54680;
+        cfg.vpn_tun = "test-tun".into();
+        cfg.dns_facade.port = 5354;
+        fs::write(&path, "ATRUST_SERVER=example.test\nATRUST_HELPER_REQUIRE_TOKEN=0\nATRUST_HELPER_PORT=1\nATRUST_SOCKS_PORT=2\nVPN_TUN=other\nATRUST_DNS_FACADE_PORT=3\n").unwrap();
+        cfg.load_env_file(false);
+        fs::remove_file(path).unwrap();
+        assert_eq!(cfg.server, "example.test");
+        assert!(cfg.helper_require_token);
+        assert_eq!(
+            (cfg.port, cfg.socks_port, cfg.dns_facade.port),
+            (54680, 1080, 5354)
+        );
+        assert_eq!(cfg.vpn_tun, "test-tun");
+    }
+
+    #[test]
+    fn facade_filters_deduplicates_and_sets_ttl() {
+        let mut cfg = test_dns().cfg;
+        let ips: Vec<Ipv4Addr> = [
+            "10.0.0.1",
+            "172.31.0.1",
+            "192.168.0.1",
+            "10.0.0.1",
+            "192.0.2.1",
+            "172.32.0.1",
+            "198.18.0.1",
+            "198.19.0.1",
+            "198.20.0.1",
+        ]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+        assert_eq!(cfg.filter(ips.clone()), ips[..3]);
+        cfg.allow_fake_ip = true;
+        let filtered = cfg.filter(ips);
+        assert_eq!(filtered.len(), 5);
+        let q = build_dns_a_query("example.test", 1).unwrap();
+        let reply = dns_response(&q, q.len(), 0, &filtered, 77);
+        assert_eq!(&reply[q.len() + 6..q.len() + 10], &77u32.to_be_bytes());
+        assert_eq!(
+            parse_dns_reply(&reply, 1, "example.test").unwrap(),
+            (0, filtered)
+        );
+    }
+
+    #[test]
+    fn upstream_udp_distinguishes_nodata_nxdomain_servfail_and_truncation() {
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let upstream = server.local_addr().unwrap();
+        let timeout = Duration::from_secs(2);
+        server.set_read_timeout(Some(timeout)).unwrap();
+        let worker = thread::spawn(move || {
+            let mut buf = [0; 512];
+            for flags in [0x8180u16, 0x8183, 0x8182, 0x8380] {
+                let (n, peer) = server.recv_from(&mut buf).unwrap();
+                buf[2..4].copy_from_slice(&flags.to_be_bytes());
+                server.send_to(&buf[..n], peer).unwrap();
+            }
+        });
+        let query = || query_dns_udp("app.example.test", upstream, timeout);
+        for rcode in [0, 3, 2] {
+            assert_eq!(query().unwrap(), (rcode, vec![]));
+        }
+        assert!(query().is_err());
+        worker.join().unwrap();
+        let mut bad = build_dns_a_query("app.example.test", 5).unwrap();
+        bad[2] = 0x81;
+        bad[7] = 1;
+        assert!(parse_dns_reply(&bad, 5, "app.example.test").is_err());
+    }
+
+    #[test]
+    fn facade_redirect_loop_guard_and_worker_cap() {
+        let mut service = test_dns();
+        service.cfg.self_redirect = true;
+        let ip = "127.0.0.1";
+        assert!(service.cfg.redirect_ip(ip, service.upstream).is_none());
+        assert!(service
+            .cfg
+            .redirect_ip("invalid", service.upstream)
+            .is_none());
+        service.upstream.set_port(5353);
+        assert!(service.cfg.redirect_ip(ip, service.upstream).is_some());
+        service.cfg.self_redirect = false;
+        assert!(service.cfg.redirect_ip(ip, service.upstream).is_none());
+        let service = Arc::new(service);
+        service.workers.store(1, Ordering::SeqCst);
+        assert!(!service.spawn(|_| panic!("over capacity")));
+    }
+
+    #[test]
+    fn helper_required_token_rejects_empty_and_body_headers() {
+        assert!(!authorized("", "", true));
+        assert!(authorized("", "", false));
+        assert!(!authorized("\r\nAuthorization: Bearer test", "test", true));
+        assert!(authorized("Authorization: Bearer test", "test", true));
+    }
+
+    #[test]
+    fn gate_boot_overrides_stale_state_and_rechecks_incomplete_handshakes() {
+        let path = env::temp_dir().join(format!("atrust-gate-test-{}", std::process::id()));
+        fs::write(&path, "open\n").unwrap();
+        let mut cfg = Config::load();
+        cfg.socks_gate_self_manage = false;
+        cfg.socks_gate_state_file = path.to_str().unwrap().into();
+        let supervisor = Supervisor::new(cfg).unwrap();
+        assert!(!SOCKS_GATE_OPEN.load(Ordering::SeqCst));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "closed\n");
+        for loopback in [false, true] {
+            supervisor.set_socks_gate(true).unwrap();
+            assert!(SOCKS_GATE_OPEN.load(Ordering::SeqCst));
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            let running = Arc::new(AtomicBool::new(true));
+            let worker_running = running.clone();
+            let fallback = supervisor.cfg.socks_dns_fallback();
+            let worker = thread::spawn(move || {
+                handle_socks_client(stream, worker_running, loopback, 2, 5, &fallback)
+            });
+            client.write_all(&[5, 1, 0]).unwrap();
+            let mut reply = [0; 2];
+            client.read_exact(&mut reply).unwrap();
+            assert_eq!(reply, [5, 0]);
+            if loopback {
+                running.store(false, Ordering::SeqCst);
+            }
+            supervisor.set_socks_gate(false).unwrap();
+            client.write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
+            client.read_exact(&mut reply).unwrap();
+            assert_eq!(reply, [5, 2]);
+            worker.join().unwrap().unwrap();
+        }
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn socks_capacity_accepts_normal_clients_below_limit() {
@@ -3192,21 +4107,32 @@ mod tests {
     #[test]
     fn socks_dns_fallback_requires_an_allowlisted_domain() {
         let fallback = SocksDnsFallback {
-            resolver: "223.5.5.5:853".to_string(),
-            tls_name: "dns.alidns.com".to_string(),
-            domains: vec!["wanyol.com".to_string(), "oppoit.com".to_string()],
+            resolver: "198.51.100.53:853".to_string(),
+            tls_name: "dns.example.net".to_string(),
+            domains: vec!["corp.example".to_string(), "internal.example".to_string()],
         };
-        assert!(fallback.matches("tower.wanyol.com"));
-        assert!(fallback.matches("WANYOL.COM."));
-        assert!(!fallback.matches("notwanyol.com"));
+        assert!(fallback.matches("app.corp.example"));
+        assert!(fallback.matches("CORP.EXAMPLE."));
+        assert!(!fallback.matches("notcorp.example"));
         assert!(!fallback.matches("example.com"));
-        assert!(!fallback.matches("10.225.56.59"));
+        assert!(!fallback.matches("10.203.0.113"));
+        assert_eq!(
+            fallback.ipv4_endpoint(),
+            Some((std::net::Ipv4Addr::new(198, 51, 100, 53), 853))
+        );
+        let disabled = SocksDnsFallback {
+            resolver: "198.51.100.53:853".to_string(),
+            tls_name: String::new(),
+            domains: vec!["corp.example".to_string()],
+        };
+        assert_eq!(disabled.ipv4_endpoint(), None);
     }
 
     #[test]
     fn dns_query_and_compressed_a_response_round_trip() {
         let id = 0x4a31;
-        let query = build_dns_a_query("tower.wanyol.com", id).unwrap();
+        let host = "app.example.test";
+        let query = build_dns_a_query(host, id).unwrap();
         assert_eq!(&query[0..2], &id.to_be_bytes());
         assert!(build_dns_a_query("bad..example", id).is_err());
 
@@ -3214,14 +4140,13 @@ mod tests {
         response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
         response[6..8].copy_from_slice(&1u16.to_be_bytes());
         response.extend_from_slice(&[
-            0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 10,
-            225, 56, 59,
+            0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 10, 203, 0, 113,
         ]);
         assert_eq!(
-            parse_dns_a_response(&response, id).unwrap(),
-            vec![std::net::Ipv4Addr::new(10, 225, 56, 59)]
+            parse_dns_a_response(&response, id, host).unwrap(),
+            vec![std::net::Ipv4Addr::new(10, 203, 0, 113)]
         );
-        assert!(parse_dns_a_response(&response, id.wrapping_add(1)).is_err());
+        assert!(parse_dns_a_response(&response, id.wrapping_add(1), host).is_err());
     }
 
     #[test]

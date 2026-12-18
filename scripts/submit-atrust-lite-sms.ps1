@@ -4,58 +4,26 @@ param(
   [string]$SmsCode,
   [string]$HostName = "",
   [string]$User = "",
-  [string]$IdentityFile = ""
+  [string]$IdentityFile = "",
+  [string]$PveHost = "",
+  [string]$Ctid = ""
 )
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "atrust-lite-ops-common.ps1")
 
-$ssh = Resolve-AtrustLiteSsh -HostName $HostName -User $User -IdentityFile $IdentityFile
-$prelude = Get-AtrustLiteRemotePrelude
-$escapedSms = $SmsCode.Replace("'", "'\''")
+$ssh = Resolve-AtrustLiteSsh -HostName $HostName -User $User -IdentityFile $IdentityFile -PveHost $PveHost -Ctid $Ctid
+$prelude = Get-AtrustLiteRemotePrelude -Ssh $ssh
 
 $remoteScript = @"
 set -euo pipefail
 $prelude
 
-export ATRUST_SMS_CODE='$escapedSms'
-token="`$(atrust_helper_token)"
-export ATRUST_HELPER_TOKEN="`${token}"
-export ATRUST_HELPER_BODY="`$(python3 - <<'PY'
-import json
-import os
-print(json.dumps({"smsCode": os.environ["ATRUST_SMS_CODE"]}))
-PY
-)"
-
 echo "== submit-response =="
-python3 - <<'PY'
-from urllib.request import Request, urlopen
-import os
-req = Request(
-    "http://127.0.0.1:54680/submit-sms",
-    data=os.environ["ATRUST_HELPER_BODY"].encode(),
-    method="POST",
-    headers={
-        "Authorization": "Bearer " + os.environ["ATRUST_HELPER_TOKEN"],
-        "Content-Type": "application/json",
-    },
-)
-with urlopen(req, timeout=120) as resp:
-    print(resp.read().decode())
-PY
+atrust_helper_request POST /submit-sms '{"smsCode":"$SmsCode"}' 120
 
 echo "== status-after =="
-python3 - <<'PY'
-from urllib.request import Request, urlopen
-import os
-req = Request(
-    "http://127.0.0.1:54680/status",
-    headers={"Authorization": "Bearer " + os.environ["ATRUST_HELPER_TOKEN"]},
-)
-with urlopen(req, timeout=30) as resp:
-    print(resp.read().decode())
-PY
+atrust_helper_request GET /status
 
 echo "== runtime-mode =="
 atrust_runtime_mode

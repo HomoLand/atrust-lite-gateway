@@ -220,6 +220,49 @@ Run the local image:
 sudo env ATRUST_IMAGE=atrust-lite-runtime:local bash scripts/atrust-vpn-run.sh
 ```
 
+## Proxmox VE 9.1 OCI (Mode A)
+
+Build locally on an amd64 Linux host with the runtime dependencies, iptables,
+GNU tar, gzip, binutils, Python 3 and Rust (or `--supervisor-bin`). Root is
+needed to check ELF dependencies inside the staging chroot. No Docker daemon
+or running container is needed.
+
+```bash
+sudo bash scripts/build-oci-tar.sh --atrust-deb ./aTrustInstaller_amd64.deb \
+  --sha256 <expected-sha256> --accept-upstream-license
+# Alternatively, stage an existing trusted, initialized runtime root:
+sudo bash scripts/build-oci-tar.sh --from-root /opt/atrust-lite-host-root
+```
+
+`--atrust-url <https-url>` can replace `--atrust-deb`. Import the local
+`dist/atrust-lite-oci.tar` (or `--output` path) with PVE 9.1 `pct create` as
+an **unprivileged OCI LXC**. Provide `/dev/net/tun`, network administration
+inside the container, and persistent storage for `/root` and
+`/usr/share/sangfor/.aTrust`. Keep the archive private. The Rust supervisor
+runs as PID 1 without systemd or a sidecar. Provision the root-only
+`/root/.atrust-lite/helper.env` after import. The image sets
+`ATRUST_HELPER_REQUIRE_TOKEN=1` (empty token returns HTTP 401) and
+`ATRUST_SOCKS_GATE_SELF_MANAGE=1` (container INPUT rule). Both default off
+outside the image. Restrict helper HTTP to a trusted management network.
+
+For operator commands use `-PveHost <ssh-host> -Ctid <id>` together, or set
+`ATRUST_LITE_PVE_HOST` and `ATRUST_LITE_PVE_CTID`. The SSH host needs Python 3
+and direct access to the container helper. Pass `-HostName <container-ip>`
+for DHCP or to override the static address from `pct config`.
+
+### Embedded DNS facade
+
+Set `ATRUST_DNS_FACADE_PORT` above zero and `ATRUST_DNS_FACADE_DOMAINS` to a
+comma- or whitespace-separated suffix list to enable UDP and TCP. No cache is
+kept. Set `ATRUST_DNS_FACADE_ALLOWED_CLIENTS` to the allowed IPv4 addresses
+(empty permits all). Other `ATRUST_DNS_FACADE_` settings and defaults:
+`BIND=0.0.0.0`, `UPSTREAM_HOST=198.18.255.1`, `UPSTREAM_PORT=53`, `TTL=5`,
+`TIMEOUT_MS=1000`, `MAX_WORKERS=64`, `ALLOW_FAKE_IP=0` and `SELF_REDIRECT=0`.
+Only private IPv4 answers are returned unless fake-IP space is enabled.
+For self-redirect, set `ATRUST_BOOTSTRAP_DNS_PRIMARY` to a local IPv4 address
+served by the facade, distinct from the upstream on port 53. Include local
+clients in the allowlist. Restart to change networking or listener settings.
+
 ## Operator Commands
 
 Configure the gateway SSH target on your workstation:
