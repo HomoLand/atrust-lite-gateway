@@ -674,6 +674,19 @@ impl Supervisor {
         if !self.cfg.agent_top_pad.is_empty() {
             cmd.env("MALLOC_TOP_PAD_", &self.cfg.agent_top_pad);
         }
+        let mut agent_preload = child_ld_preload();
+        if !self.cfg.agent_malloc_trim_interval.is_empty()
+            && Path::new("/opt/atrust-lite/libmalloc_trim.so").exists()
+        {
+            if !agent_preload.is_empty() {
+                agent_preload.push(':');
+            }
+            agent_preload.push_str("/opt/atrust-lite/libmalloc_trim.so");
+            cmd.env(
+                "ATRUST_MALLOC_TRIM_INTERVAL_SECONDS",
+                &self.cfg.agent_malloc_trim_interval,
+            );
+        }
         cmd.arg("--plugin")
             .arg("plugins/aTrustCore")
             .arg("--enable-http")
@@ -682,7 +695,7 @@ impl Supervisor {
             .stdout(open_log(DEFAULT_CORE_AGENT_LOG))
             .stderr(open_log(DEFAULT_CORE_AGENT_LOG))
             .env("FAKE_LOGIN", "sangfor")
-            .env("LD_PRELOAD", child_ld_preload())
+            .env("LD_PRELOAD", agent_preload)
             .env("LD_LIBRARY_PATH", self.cfg.library_path());
         unsafe {
             cmd.pre_exec(|| {
@@ -737,6 +750,9 @@ impl Supervisor {
         }
         if !self.cfg.xtunnel_gogc.is_empty() {
             cmd.env("GOGC", &self.cfg.xtunnel_gogc);
+        }
+        if !self.cfg.xtunnel_arena.is_empty() {
+            cmd.env("MALLOC_ARENA_MAX", &self.cfg.xtunnel_arena);
         }
         if self.cfg.xtunnel_no_watchdog {
             cmd.env("GO_DEBUG_MODE", "1");

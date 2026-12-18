@@ -20,6 +20,7 @@ pub(super) struct Config {
     pub(super) agent_mmap_threshold: String,
     pub(super) agent_trim_threshold: String,
     pub(super) agent_top_pad: String,
+    pub(super) agent_malloc_trim_interval: String,
     pub(super) trim_enabled: bool,
     pub(super) trim_file_mb: u64,
     pub(super) trim_total_mb: u64,
@@ -31,6 +32,7 @@ pub(super) struct Config {
     pub(super) dns_facade: DnsFacadeConfig,
     pub(super) xtunnel_gomemlimit: String,
     pub(super) xtunnel_gogc: String,
+    pub(super) xtunnel_arena: String,
     pub(super) xtunnel_no_watchdog: bool,
     pub(super) bind_addr: String,
     pub(super) port: u16,
@@ -145,6 +147,7 @@ impl Config {
             agent_mmap_threshold: env_value("ATRUST_AGENT_MALLOC_MMAP_THRESHOLD", ""),
             agent_trim_threshold: env_value("ATRUST_AGENT_MALLOC_TRIM_THRESHOLD", ""),
             agent_top_pad: env_value("ATRUST_AGENT_MALLOC_TOP_PAD", ""),
+            agent_malloc_trim_interval: env_value("ATRUST_AGENT_MALLOC_TRIM_INTERVAL_SECONDS", ""),
             trim_enabled: env_flag_enabled("ATRUST_LOG_TRIM_ENABLED", false),
             trim_file_mb: env_value("ATRUST_LOG_TRIM_MAX_FILE_MB", "8")
                 .parse()
@@ -158,6 +161,7 @@ impl Config {
             dns_facade: DnsFacadeConfig::load(),
             xtunnel_gomemlimit: env_value("ATRUST_XTUNNEL_GOMEMLIMIT", ""),
             xtunnel_gogc: env_value("ATRUST_XTUNNEL_GOGC", ""),
+            xtunnel_arena: env_value("ATRUST_XTUNNEL_MALLOC_ARENA_MAX", ""),
             xtunnel_no_watchdog: env_flag_enabled("ATRUST_XTUNNEL_NO_WATCHDOG", false),
             sdk_path: env_value("ATRUST_SDK_LIB", DEFAULT_SDK_PATH),
             helper_env_file: env_value(
@@ -252,6 +256,7 @@ impl Config {
             "ATRUST_AGENT_MALLOC_MMAP_THRESHOLD" => self.agent_mmap_threshold = value,
             "ATRUST_AGENT_MALLOC_TRIM_THRESHOLD" => self.agent_trim_threshold = value,
             "ATRUST_AGENT_MALLOC_TOP_PAD" => self.agent_top_pad = value,
+            "ATRUST_AGENT_MALLOC_TRIM_INTERVAL_SECONDS" => self.agent_malloc_trim_interval = value,
             "ATRUST_LOG_TRIM_ENABLED" => self.trim_enabled = flag_enabled(&value),
             "ATRUST_LOG_TRIM_MAX_FILE_MB" => self.trim_file_mb = value.parse().unwrap_or(8),
             "ATRUST_LOG_TRIM_MAX_TOTAL_MB" => self.trim_total_mb = value.parse().unwrap_or(32),
@@ -263,6 +268,7 @@ impl Config {
             "ATRUST_BOOTSTRAP_DNS_SECONDARY" => self.secondary_dns = value,
             "ATRUST_XTUNNEL_GOMEMLIMIT" => self.xtunnel_gomemlimit = value,
             "ATRUST_XTUNNEL_GOGC" => self.xtunnel_gogc = value,
+            "ATRUST_XTUNNEL_MALLOC_ARENA_MAX" => self.xtunnel_arena = value,
             "ATRUST_XTUNNEL_NO_WATCHDOG" => self.xtunnel_no_watchdog = flag_enabled(&value),
             key if key.starts_with("ATRUST_DNS_FACADE_") => self.dns_facade.set(key, value),
             "ATRUST_CONNECTED_SIGNAL_FILE" => self.connected_signal_file = value,

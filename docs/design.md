@@ -159,49 +159,62 @@ state.
 ## PVE 9.1 OCI Mode
 
 `scripts/build-oci-tar.sh` builds a single-layer OCI Image Layout archive
-compressed with `gzip -n -9` by default, or `zstd -19 -T0`
-(`application/vnd.oci.image.layer.v1.tar+zstd`) via `--compression zstd`, for
-native unprivileged LXC import. Both a licensed local package and a trusted
-`--from-root` use a fresh staging root, xtables plugins (including
-`libxt_mark.so` and `libxt_multiport.so`), a freshly installed supervisor and
-staged ELF checks. Zero-risk slimming removes known-unmapped Sangfor
-GUI/diagnostic binaries and `libAuthCore.a`, trims `gconv` modules, prunes
-unreferenced system libraries outside a narrow `DT_NEEDED`/`dlopen` allowlist
-(omitting blanket `libQt5*`, and reclaiming unreferenced OpenSSL 3 libraries,
-`engines-3`, `ossl-modules`, and shadowed system `libcrypto.so.1.1` when bundled
+compressed with `gzip -n -9` by default, `zstd -19 --long=27 -T0` via
+`--compression zstd`, or `zstd --ultra -22 --long=27 -T0` via
+`--compression zstd-ultra` (both using
+`application/vnd.oci.image.layer.v1.tar+zstd`), for native unprivileged LXC
+import. Both a licensed local package and a trusted `--from-root` use a fresh
+staging root, xtables plugins (including `libxt_mark.so` and
+`libxt_multiport.so`), a freshly installed supervisor and staged ELF checks.
+Zero-risk slimming removes known-unmapped Sangfor GUI/diagnostic binaries and
+`libAuthCore.a`, trims `gconv` modules, prunes unreferenced system libraries
+outside a narrow `DT_NEEDED`/`dlopen` allowlist (omitting blanket `libQt5*`,
+and reclaiming unreferenced OpenSSL 3 libraries, `engines-3`, `ossl-modules`,
+and shadowed system `libcrypto.so.1.1` when bundled
 `resources/bin/libssl.so.1.1` + `libcrypto.so.1.1` exist), and deduplicates
-merged-`/usr` `/lib` copies into relative symlinks. Exact filename/symlink
-matches take precedence over SONAME aliases so unlinked sibling library copies
-are reclaimed. Optional non-core vendor plugins may be removed explicitly via
+merged-`/usr` `/lib` copies into relative symlinks (including patch-skewed
+regular ELF pairs by retaining the newer `mtime`, or `/lib` on tie, in
+`/usr/lib/x86_64-linux-gnu/` before linking). Exact filename/symlink matches
+take precedence over SONAME aliases so unlinked sibling library copies are
+reclaimed. Opt-in `--experimental-prune-dead-libs` removes 23 verified-dead
+legacy `resources/bin/` files (NSS/NSPR, UKey/PKCS#11, orphaned libraries, and
+`gtk_launch`). Optional non-core vendor plugins may be removed explicitly via
 `--experimental-prune-plugins <comma-separated-so-names>` (core plugins,
 including `libaTrustEnvReportor.so` and `libaTrustEnvChecker.so`, are refused;
-pruning `libEAIOSDKWrapper.so` also removes its exclusive `libeaio_stub.so`
-dependency). Optional `--experimental-headless-shims <dir>` installs local
-headless replacements (`libQtSolutions_SingleApplication-head.so`,
-`libicudata.so.72.1`, `libX11.so.6`, `libXtst.so.6`) before BFS pruning so
-orphaned GUI/graphics libraries cascade-prune automatically. The builder removes
-runtime homes, sessions, logs and temporary state and resets local host/resolver
-files before packing. Use only a dedicated runtime root, not a general-purpose
-machine filesystem.
+optional `libDefenserUpdate.so` is allowed; pruning `libEAIOSDKWrapper.so` also
+removes its exclusive `libeaio_stub.so` dependency). Optional
+`--experimental-headless-shims <dir>` installs local headless replacements
+(`libQtSolutions_SingleApplication-head.so`, `libQtSolutions_Service-head.so`,
+`libicudata.so.72.1`, `libX11.so.6`, `libXtst.so.6`, `libgio-2.0.so.0`,
+`libgobject-2.0.so.0`) before BFS pruning so orphaned GUI/graphics/network/GIO
+libraries cascade-prune automatically, and installs optional
+`libmalloc_trim.so` to `/opt/atrust-lite/libmalloc_trim.so` (`0755`). The
+builder removes runtime homes, sessions, logs and temporary state and resets
+local host/resolver files before packing. Use only a dedicated runtime root, not
+a general-purpose machine filesystem.
 
 The Rust supervisor is PID 1. `ATRUST_AUTO_DETECT_IPTABLES=1` selects the
 backend before network initialization. `ATRUST_HELPER_REQUIRE_TOKEN=1` rejects
 requests without a configured token; `ATRUST_SOCKS_GATE_SELF_MANAGE=1` owns
 the non-loopback INPUT reject rule inside the container. The image defaults
 `ATRUST_DNS_FACADE_SELF_REDIRECT=0`, `ATRUST_SOCKS_IO_TIMEOUT_SECONDS=660`,
-`ATRUST_AGENT_MALLOC_ARENA_MAX=2`, `ATRUST_AGENT_MALLOC_MMAP_THRESHOLD=131072`,
+`ATRUST_AGENT_MALLOC_ARENA_MAX=2`, `ATRUST_AGENT_MALLOC_MMAP_THRESHOLD=16384`,
 `ATRUST_AGENT_MALLOC_TRIM_THRESHOLD=131072`, `ATRUST_AGENT_MALLOC_TOP_PAD=65536`,
-and `ATRUST_LOG_TRIM_ENABLED=1`. Memory and firewall start closed regardless of
-the persisted gate file. Loopback probes can run before opening. External SOCKS
-clients are checked at accept and again before CONNECT lookup and reply.
-`/status` exposes `socksGate`, `dnsFacade`, `cgroupMemoryBytes`,
-`cgroupMemoryPeakBytes`, and `recoveryAttempts` alongside SDK health. SIGTERM
-stops listeners and gives vendor children up to three seconds to exit.
+`ATRUST_XTUNNEL_MALLOC_ARENA_MAX=2`, and `ATRUST_LOG_TRIM_ENABLED=1`. Memory and
+firewall start closed regardless of the persisted gate file. Loopback probes
+can run before opening. External SOCKS clients are checked at accept and again
+before CONNECT lookup and reply. `/status` exposes `socksGate`, `dnsFacade`,
+`cgroupMemoryBytes`, `cgroupMemoryPeakBytes`, and `recoveryAttempts` alongside
+SDK health. SIGTERM stops listeners and gives vendor children up to three
+seconds to exit.
 
 Only server, token, username, password and domain reload per request. Optional
-`ATRUST_XTUNNEL_GOMEMLIMIT`, `ATRUST_XTUNNEL_GOGC`, and opt-in
-`ATRUST_XTUNNEL_NO_WATCHDOG` (off by default; re-verify on upstream vendor
-binary upgrades) apply to the tunnel child.
+`ATRUST_XTUNNEL_GOMEMLIMIT`, `ATRUST_XTUNNEL_GOGC`,
+`ATRUST_XTUNNEL_MALLOC_ARENA_MAX`, and opt-in `ATRUST_XTUNNEL_NO_WATCHDOG` (off
+by default; re-verify on upstream vendor binary upgrades) apply to the tunnel
+child. Opt-in `ATRUST_AGENT_MALLOC_TRIM_INTERVAL_SECONDS` stays off by default
+and drives periodic `malloc_trim(0)` when `/opt/atrust-lite/libmalloc_trim.so`
+is installed.
 With `ATRUST_DNS_FACADE_PORT` and `ATRUST_DNS_FACADE_DOMAINS` configured, the
 UDP/TCP facade runs inside the `epoll` reactor using `ATRUST_DNS_FACADE_BIND`
 and checks `ATRUST_DNS_FACADE_ALLOWED_CLIENTS` before parsing requests.

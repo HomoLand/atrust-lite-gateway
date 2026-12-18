@@ -1,7 +1,8 @@
 /*
- * Headless Qt5Core/Qt5Network replacement for libQtSolutions_SingleApplication-head.so.
+ * Headless Qt5Core-only replacement for libQtSolutions_SingleApplication-head.so.
  *
- * Implements the ABI subset required by headless console binaries without pulling in
+ * Implements the ABI subset required by headless console binaries using pure
+ * POSIX AF_UNIX sockets and fcntl file locks without pulling in Qt5Network,
  * Qt5Widgets, Qt5Gui, OpenGL, X11, or font rendering libraries.
  *
  * License: MIT
@@ -15,7 +16,7 @@
 #include <QObject>
 #include <QString>
 
-class QLocalServer;
+class QSocketNotifier;
 
 namespace QtLP_Private {
 
@@ -76,7 +77,9 @@ private:
     QString m_id;
     QString m_socketName;
     QtLP_Private::QtLockedFile m_lockFile;
-    QLocalServer *m_server;
+    int m_serverFd;
+    QSocketNotifier *m_notifier;
+    QtLP_Private::QtLockedFile::LockScope m_scope;
 };
 
 class QtSingleCoreApplication : public QCoreApplication {

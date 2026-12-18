@@ -1,24 +1,29 @@
 /*
- * Headless Qt5Core/Qt5Network replacement for libQtSolutions_SingleApplication-head.so.
+ * Headless Qt5Core-only replacement for libQtSolutions_SingleApplication-head.so.
+ *
+ * Uses pure POSIX AF_UNIX sockets and fcntl advisory locks so libQt5Network.so.5
+ * (and its Kerberos/NSS/TLS transitive dependencies) are never required.
  *
  * License: MIT
  */
 
 #include "headless_singleapp.hpp"
 
-#include <QAbstractSocket>
 #include <QByteArray>
 #include <QCryptographicHash>
-#include <QDataStream>
 #include <QDir>
 #include <QElapsedTimer>
-#include <QLocalServer>
-#include <QLocalSocket>
+#include <QSocketNotifier>
+#include <QStringList>
 
 #include <cerrno>
 #include <cstddef>
 #include <cstring>
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #if defined(__x86_64__)
@@ -31,6 +36,25 @@ static_assert(sizeof(QtSingleCoreApplication) == sizeof(QCoreApplication) + size
 namespace {
 
 const char kAckToken[4] = {'a', 'c', 'k', '\0'};
+const qint32 kMaxFrameBytes = 16 * 1024 * 1024;
+
+inline void encodeLe32(char out[4], qint32 value)
+{
+    const quint32 u = static_cast<quint32>(value);
+    out[0] = static_cast<char>(u & 0xFFu);
+    out[1] = static_cast<char>((u >> 8) & 0xFFu);
+    out[2] = static_cast<char>((u >> 16) & 0xFFu);
+    out[3] = static_cast<char>((u >> 24) & 0xFFu);
+}
+
+inline qint32 decodeLe32(const char in[4])
+{
+    const quint32 u = static_cast<quint32>(static_cast<unsigned char>(in[0])) |
+                      (static_cast<quint32>(static_cast<unsigned char>(in[1])) << 8) |
+                      (static_cast<quint32>(static_cast<unsigned char>(in[2])) << 16) |
+                      (static_cast<quint32>(static_cast<unsigned char>(in[3])) << 24);
+    return static_cast<qint32>(u);
+}
 
 QString buildSocketPath(const QString &appId,
                         QtLP_Private::QtLockedFile::LockScope scope,
@@ -49,49 +73,194 @@ QString buildSocketPath(const QString &appId,
     return QDir(baseDir).filePath(leaf);
 }
 
-bool writeAll(QLocalSocket &socket, const char *data, qint64 len, int timeoutMs)
+bool fillUnixAddr(const QString &socketPath, struct sockaddr_un &addr, socklen_t &addrLen)
 {
-    qint64 sent = 0;
-    QElapsedTimer timer;
-    timer.start();
-    while (sent < len) {
-        qint64 n = socket.write(data + sent, len - sent);
-        if (n < 0) {
-            return false;
-        }
-        sent += n;
-        int remaining = timeoutMs - static_cast<int>(timer.elapsed());
-        if (remaining <= 0) {
-            return false;
-        }
-        if (socket.bytesToWrite() > 0 && !socket.waitForBytesWritten(remaining)) {
-            return false;
-        }
+    const QByteArray encoded = QFile::encodeName(socketPath);
+    if (encoded.isEmpty() || static_cast<size_t>(encoded.size()) >= sizeof(addr.sun_path)) {
+        return false;
     }
+
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, encoded.constData(), static_cast<size_t>(encoded.size()) + 1);
+    addrLen = static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) +
+                                     static_cast<size_t>(encoded.size()) + 1);
     return true;
 }
 
-bool readAll(QLocalSocket &socket, char *data, qint64 len, int timeoutMs)
+int pollFd(int fd, short events, int timeoutMs)
 {
-    qint64 got = 0;
     QElapsedTimer timer;
     timer.start();
-    while (got < len) {
-        qint64 avail = socket.bytesAvailable();
-        if (avail <= 0) {
+
+    for (;;) {
+        int remaining = timeoutMs - static_cast<int>(timer.elapsed());
+        if (remaining < 0) {
+            remaining = 0;
+        }
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = events;
+        pfd.revents = 0;
+
+        int rc = ::poll(&pfd, 1, remaining);
+        if (rc < 0 && errno == EINTR) {
+            if (timer.elapsed() >= timeoutMs) {
+                return 0;
+            }
+            continue;
+        }
+        return rc;
+    }
+}
+
+bool writeAllFd(int fd, const char *data, size_t len, int timeoutMs)
+{
+    size_t sent = 0;
+    QElapsedTimer timer;
+    timer.start();
+
+    while (sent < len) {
+        ssize_t n = ::send(fd, data + sent, len - sent, MSG_NOSIGNAL);
+        if (n > 0) {
+            sent += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             int remaining = timeoutMs - static_cast<int>(timer.elapsed());
-            if (remaining <= 0 || !socket.waitForReadyRead(remaining)) {
+            if (remaining <= 0 || pollFd(fd, POLLOUT, remaining) <= 0) {
                 return false;
             }
             continue;
         }
-        qint64 n = socket.read(data + got, len - got);
-        if (n <= 0) {
-            return false;
-        }
-        got += n;
+        return false;
     }
     return true;
+}
+
+bool readAllFd(int fd, char *data, size_t len, int timeoutMs)
+{
+    size_t got = 0;
+    QElapsedTimer timer;
+    timer.start();
+
+    while (got < len) {
+        ssize_t n = ::recv(fd, data + got, len - got, 0);
+        if (n > 0) {
+            got += static_cast<size_t>(n);
+            continue;
+        }
+        if (n == 0) {
+            return false;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            int remaining = timeoutMs - static_cast<int>(timer.elapsed());
+            if (remaining <= 0 || pollFd(fd, POLLIN, remaining) <= 0) {
+                return false;
+            }
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+int listenUnixSocket(const QString &socketPath, QtLP_Private::QtLockedFile::LockScope scope)
+{
+    struct sockaddr_un addr;
+    socklen_t addrLen = 0;
+    if (!fillUnixAddr(socketPath, addr, addrLen)) {
+        return -1;
+    }
+
+    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) {
+        return -1;
+    }
+
+    if (::bind(fd, reinterpret_cast<const struct sockaddr *>(&addr), addrLen) != 0) {
+        if (errno == EADDRINUSE) {
+            ::unlink(addr.sun_path);
+            if (::bind(fd, reinterpret_cast<const struct sockaddr *>(&addr), addrLen) != 0) {
+                ::close(fd);
+                return -1;
+            }
+        } else {
+            ::close(fd);
+            return -1;
+        }
+    }
+
+    if (scope == QtLP_Private::QtLockedFile::UserScope) {
+        ::chmod(addr.sun_path, 0600);
+    }
+
+    if (::listen(fd, 16) != 0) {
+        ::close(fd);
+        ::unlink(addr.sun_path);
+        return -1;
+    }
+
+    return fd;
+}
+
+int connectUnixSocket(const QString &socketPath, int timeoutMs)
+{
+    struct sockaddr_un addr;
+    socklen_t addrLen = 0;
+    if (!fillUnixAddr(socketPath, addr, addrLen)) {
+        return -1;
+    }
+
+    QElapsedTimer timer;
+    timer.start();
+    const int effectiveTimeout = (timeoutMs < 0) ? 0 : timeoutMs;
+
+    for (;;) {
+        int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (fd < 0) {
+            return -1;
+        }
+
+        int rc = ::connect(fd, reinterpret_cast<const struct sockaddr *>(&addr), addrLen);
+        if (rc == 0) {
+            return fd;
+        }
+
+        int err = errno;
+        if (err == EINPROGRESS) {
+            int remaining = effectiveTimeout - static_cast<int>(timer.elapsed());
+            if (remaining < 0) {
+                remaining = 0;
+            }
+            if (pollFd(fd, POLLOUT, remaining) > 0) {
+                int soErr = 0;
+                socklen_t soLen = sizeof(soErr);
+                if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 && soErr == 0) {
+                    return fd;
+                }
+                err = soErr;
+            } else {
+                ::close(fd);
+                return -1;
+            }
+        }
+
+        ::close(fd);
+        if (err != ECONNREFUSED && err != ENOENT && err != EAGAIN) {
+            return -1;
+        }
+        if (timer.elapsed() >= effectiveTimeout) {
+            return -1;
+        }
+        ::usleep(10000);
+    }
 }
 
 } // namespace
@@ -222,7 +391,9 @@ QtLocalPeer::QtLocalPeer(QObject *parent,
     : QObject(parent),
       m_id(appId),
       m_lockFile(scope),
-      m_server(new QLocalServer(this))
+      m_serverFd(-1),
+      m_notifier(nullptr),
+      m_scope(scope)
 {
     if (m_id.isEmpty()) {
         m_id = QCoreApplication::applicationFilePath();
@@ -236,8 +407,18 @@ QtLocalPeer::QtLocalPeer(QObject *parent,
 
 QtLocalPeer::~QtLocalPeer()
 {
-    if (m_server && m_server->isListening()) {
-        m_server->close();
+    if (m_notifier) {
+        m_notifier->setEnabled(false);
+        delete m_notifier;
+        m_notifier = nullptr;
+    }
+    if (m_serverFd >= 0) {
+        ::close(m_serverFd);
+        m_serverFd = -1;
+        const QByteArray encoded = QFile::encodeName(m_socketName);
+        if (!encoded.isEmpty()) {
+            ::unlink(encoded.constData());
+        }
     }
 }
 
@@ -253,14 +434,11 @@ bool QtLocalPeer::isClient()
         return true;
     }
 
-    bool ok = m_server->listen(m_socketName);
-    if (!ok && m_server->serverError() == QAbstractSocket::AddressInUseError) {
-        QLocalServer::removeServer(m_socketName);
-        ok = m_server->listen(m_socketName);
-    }
-    if (ok) {
-        QObject::connect(m_server, &QLocalServer::newConnection,
-                         this, &QtLocalPeer::receiveConnection);
+    m_serverFd = listenUnixSocket(m_socketName, m_scope);
+    if (m_serverFd >= 0) {
+        m_notifier = new QSocketNotifier(m_serverFd, QSocketNotifier::Read, this);
+        QObject::connect(m_notifier, SIGNAL(activated(int)),
+                         this, SLOT(receiveConnection()));
     }
     return false;
 }
@@ -271,56 +449,40 @@ bool QtLocalPeer::sendMessage(const QString &message, int timeout)
         return false;
     }
 
-    QLocalSocket socket;
     QElapsedTimer timer;
     timer.start();
     const int effectiveTimeout = (timeout < 0) ? 0 : timeout;
 
-    bool connected = false;
-    while (!connected) {
-        socket.connectToServer(m_socketName);
-        int remaining = effectiveTimeout - static_cast<int>(timer.elapsed());
-        if (remaining < 0) {
-            remaining = 0;
-        }
-        connected = socket.waitForConnected(remaining);
-        if (connected) {
-            break;
-        }
-        if (socket.error() != QLocalSocket::ConnectionRefusedError &&
-            socket.error() != QLocalSocket::ServerNotFoundError) {
-            return false;
-        }
-        if (timer.elapsed() >= effectiveTimeout) {
-            return false;
-        }
-        ::usleep(10000);
+    int fd = connectUnixSocket(m_socketName, effectiveTimeout);
+    if (fd < 0) {
+        return false;
     }
 
-    QByteArray utf8 = message.toUtf8();
-    QByteArray frame;
-    frame.reserve(4 + utf8.size());
-    QDataStream out(&frame, QIODevice::WriteOnly);
-    out.setByteOrder(QDataStream::LittleEndian);
-    out << static_cast<qint32>(utf8.size());
-    frame.append(utf8);
+    const QByteArray utf8 = message.toUtf8();
+    if (utf8.size() > kMaxFrameBytes) {
+        ::close(fd);
+        return false;
+    }
+
+    QByteArray frame(4 + utf8.size(), Qt::Uninitialized);
+    encodeLe32(frame.data(), static_cast<qint32>(utf8.size()));
+    if (!utf8.isEmpty()) {
+        std::memcpy(frame.data() + 4, utf8.constData(), static_cast<size_t>(utf8.size()));
+    }
 
     int remaining = effectiveTimeout - static_cast<int>(timer.elapsed());
-    if (remaining <= 0 || !writeAll(socket, frame.constData(), frame.size(), remaining)) {
-        socket.abort();
+    if (remaining <= 0 || !writeAllFd(fd, frame.constData(), static_cast<size_t>(frame.size()), remaining)) {
+        ::close(fd);
         return false;
     }
 
     char ack[sizeof(kAckToken)] = {};
     remaining = effectiveTimeout - static_cast<int>(timer.elapsed());
-    bool ackOk = (remaining > 0) &&
-                 readAll(socket, ack, static_cast<qint64>(sizeof(ack)), remaining) &&
-                 (std::memcmp(ack, kAckToken, sizeof(kAckToken)) == 0);
+    const bool ackOk = (remaining > 0) &&
+                       readAllFd(fd, ack, sizeof(ack), remaining) &&
+                       (std::memcmp(ack, kAckToken, sizeof(kAckToken)) == 0);
 
-    socket.disconnectFromServer();
-    if (socket.state() != QLocalSocket::UnconnectedState) {
-        socket.waitForDisconnected(100);
-    }
+    ::close(fd);
     return ackOk;
 }
 
@@ -336,31 +498,39 @@ QString QtLocalPeer::getCommObjPath() const
 
 void QtLocalPeer::receiveConnection()
 {
-    while (m_server->hasPendingConnections()) {
-        QLocalSocket *socket = m_server->nextPendingConnection();
-        if (!socket) {
-            continue;
+    if (m_serverFd < 0) {
+        return;
+    }
+
+    QStringList messages;
+    const int ioTimeoutMs = 1000;
+
+    for (;;) {
+        int clientFd = ::accept4(m_serverFd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        if (clientFd < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
         }
 
-        const int ioTimeoutMs = 1000;
         char lenBuf[4] = {};
-        if (readAll(*socket, lenBuf, static_cast<qint64>(sizeof(lenBuf)), ioTimeoutMs)) {
-            QDataStream in(QByteArray::fromRawData(lenBuf, sizeof(lenBuf)));
-            in.setByteOrder(QDataStream::LittleEndian);
-            qint32 payloadLen = 0;
-            in >> payloadLen;
-
-            // Cap single IPC message size at 16 MiB to guard against malformed frames.
-            if (payloadLen >= 0 && payloadLen <= 16 * 1024 * 1024) {
+        if (readAllFd(clientFd, lenBuf, sizeof(lenBuf), ioTimeoutMs)) {
+            const qint32 payloadLen = decodeLe32(lenBuf);
+            if (payloadLen >= 0 && payloadLen <= kMaxFrameBytes) {
                 QByteArray payload(payloadLen, Qt::Uninitialized);
-                if (payloadLen == 0 || readAll(*socket, payload.data(), payloadLen, ioTimeoutMs)) {
-                    writeAll(*socket, kAckToken, static_cast<qint64>(sizeof(kAckToken)), ioTimeoutMs);
-                    socket->disconnectFromServer();
-                    Q_EMIT messageReceived(QString::fromUtf8(payload));
+                if (payloadLen == 0 ||
+                    readAllFd(clientFd, payload.data(), static_cast<size_t>(payloadLen), ioTimeoutMs)) {
+                    writeAllFd(clientFd, kAckToken, sizeof(kAckToken), ioTimeoutMs);
+                    messages.append(QString::fromUtf8(payload));
                 }
             }
         }
-        socket->deleteLater();
+        ::close(clientFd);
+    }
+
+    for (int i = 0; i < messages.size(); ++i) {
+        Q_EMIT messageReceived(messages.at(i));
     }
 }
 

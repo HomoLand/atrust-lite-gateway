@@ -9,8 +9,9 @@ fail() { echo "build-oci-tar: $*" >&2; exit 1; }
 usage() {
   cat <<'USAGE'
 Usage: bash scripts/build-oci-tar.sh [--output <tar>] [--supervisor-bin <path>]
-       [--compression <gzip|zstd>]
+       [--compression <gzip|zstd|zstd-ultra>]
        [--experimental-prune-plugins <comma-separated-so-names>]
+       [--experimental-prune-dead-libs]
        [--experimental-headless-shims <dir>]
        (--atrust-deb <deb> | --atrust-url <https-url>) --accept-upstream-license [--sha256 <hex>]
        OR --from-root <trusted initialized runtime directory>
@@ -23,6 +24,7 @@ from_root=''
 supervisor_bin=''
 compression='gzip'
 experimental_prune_plugins=''
+experimental_prune_dead_libs=0
 experimental_headless_shims=''
 init_args=()
 while (($#)); do
@@ -39,18 +41,20 @@ while (($#)); do
         *) init_args+=("$1" "$2") ;;
       esac
       shift 2 ;;
+    --experimental-prune-dead-libs) experimental_prune_dead_libs=1; shift ;;
     --accept-upstream-license) init_args+=("$1"); shift ;;
     -h|--help) usage; exit 0 ;;
     *) fail "unknown argument: $1" ;;
   esac
 done
 case "$compression" in
-  gzip|zstd) ;;
-  *) fail "unsupported --compression value: $compression (expected gzip or zstd)" ;;
+  gzip) compression_cmd='gzip' ;;
+  zstd|zstd-ultra) compression_cmd='zstd' ;;
+  *) fail "unsupported --compression value: $compression (expected gzip, zstd, or zstd-ultra)" ;;
 esac
 [[ "$(uname -m)" == x86_64 && "$(uname -s)" == Linux ]] || fail 'requires Linux amd64'
 [[ $EUID == 0 ]] || fail 'run as root for staged chroot validation'
-for cmd in chroot python3 readelf tar sha256sum ldd "$compression"; do
+for cmd in chroot python3 readelf tar sha256sum ldd "$compression_cmd"; do
   command -v "$cmd" >/dev/null || fail "missing required command: $cmd"
 done
 unset LD_PRELOAD LD_LIBRARY_PATH
@@ -123,6 +127,13 @@ apply_headless_shims() {
     echo "experimental-headless-shims: installed SingleApplication shim and removed GUI helpers" >&2
   fi
 
+  shim_src="${shims_dir}/libQtSolutions_Service-head.so"
+  if [[ -f "$shim_src" && -d "$bin_dir" ]]; then
+    rm -f -- "${bin_dir}/libQtSolutions_Service-head.so"
+    install -m 0755 "$shim_src" "${bin_dir}/libQtSolutions_Service-head.so"
+    echo "experimental-headless-shims: installed libQtSolutions_Service-head.so shim" >&2
+  fi
+
   shim_src="${shims_dir}/libicudata.so.72.1"
   if [[ -f "$shim_src" && ( -f "${usr_lib}/libicudata.so.72.1" || -L "${usr_lib}/libicudata.so.72.1" || -f "${lib_dir}/libicudata.so.72.1" ) ]]; then
     install -d -m 0755 "$usr_lib"
@@ -132,7 +143,7 @@ apply_headless_shims() {
   fi
 
   local soname
-  for soname in libX11.so.6 libXtst.so.6; do
+  for soname in libX11.so.6 libXtst.so.6 libgio-2.0.so.0 libgobject-2.0.so.0; do
     shim_src="${shims_dir}/${soname}"
     [[ -f "$shim_src" ]] || continue
     dst="${usr_lib}/${soname}"
@@ -143,11 +154,13 @@ apply_headless_shims() {
     target_base=''
     if [[ -L "$dst" ]]; then
       target_base="$(basename -- "$(readlink "$dst")")"
-      case "$target_base" in
-        "${soname}."*) ;;
-        *) target_base='' ;;
-      esac
+    elif [[ -L "${lib_dir}/${soname}" ]]; then
+      target_base="$(basename -- "$(readlink "${lib_dir}/${soname}")")"
     fi
+    case "$target_base" in
+      "${soname}."*) ;;
+      *) target_base='' ;;
+    esac
     rm -f -- "${usr_lib}/${soname}."* "${lib_dir}/${soname}" "${lib_dir}/${soname}."*
     if [[ -n "$target_base" ]]; then
       install -m 0644 "$shim_src" "${usr_lib}/${target_base}"
@@ -158,15 +171,26 @@ apply_headless_shims() {
     fi
     echo "experimental-headless-shims: installed ${soname} shim" >&2
   done
+
+  shim_src="${shims_dir}/libmalloc_trim.so"
+  if [[ -f "$shim_src" ]]; then
+    install -d -m 0755 "${root}/opt/atrust-lite"
+    rm -f -- "${root}/opt/atrust-lite/libmalloc_trim.so"
+    install -m 0755 "$shim_src" "${root}/opt/atrust-lite/libmalloc_trim.so"
+    echo "experimental-headless-shims: installed libmalloc_trim.so preload shim" >&2
+  fi
 }
 
 # Zero-risk image slimming: remove known-unmapped Sangfor GUI/diagnostic tools,
-# trim gconv to common encodings, optionally prune explicitly requested non-core
-# plugins, optionally install headless replacement shims (before BFS so orphaned
-# GUI/graphics libraries cascade-prune), remove unreferenced system libs outside
-# the DT_NEEDED/dlopen allowlist, and deduplicate merged-/usr /lib copies into
-# relative symlinks.
+# trim gconv to common encodings, optionally prune dead legacy Sangfor libs,
+# optionally prune explicitly requested non-core plugins, optionally install
+# headless replacement shims (before BFS so orphaned GUI/graphics libraries
+# cascade-prune), remove unreferenced system libs outside the DT_NEEDED/dlopen
+# allowlist, and deduplicate merged-/usr /lib copies into relative symlinks.
 prune_unused_sangfor_files "$root"
+if [[ "$experimental_prune_dead_libs" == 1 ]]; then
+  prune_dead_sangfor_libs "$root"
+fi
 prune_gconv_modules "$root"
 if [[ -n "$experimental_prune_plugins" ]]; then
   prune_experimental_plugins "$root" "$experimental_prune_plugins"
@@ -206,6 +230,9 @@ for plugin in "${root}${bin}/plugins/aTrustCore/"*.so; do
   [[ -f "$plugin" ]] || continue
   check_elf "${plugin#${root}}"
 done
+if [[ -f "${root}/opt/atrust-lite/libmalloc_trim.so" ]]; then
+  check_elf /opt/atrust-lite/libmalloc_trim.so
+fi
 leaked_state="$(find "$root" \( -type f \( -name 'helper.env' -o -name 'helper.env.*' -o -name 'connected.request' -o -name 'socks-gate.state' -o -name 'Cookies.txt' \) -o -type d -name '.atrust-lite' \) -print)"
 [[ -z "$leaked_state" ]] || fail "refusing to package runtime state/credentials found in staged root: ${leaked_state}"
 
@@ -230,7 +257,11 @@ mkdir -p "$blobs" "$(dirname "$output")"
 tar --numeric-owner -C "$root" -cf "$work/layer.tar" .
 diff_id="$(sha256sum "$work/layer.tar" | awk '{print $1}')"
 if [[ "$compression" == zstd ]]; then
-  zstd -19 -T0 --rm "$work/layer.tar"
+  zstd -19 --long=27 -T0 --rm "$work/layer.tar"
+  compressed_layer="$work/layer.tar.zst"
+  layer_media_kind='layer.v1.tar+zstd'
+elif [[ "$compression" == zstd-ultra ]]; then
+  zstd --ultra -22 --long=27 -T0 --rm "$work/layer.tar"
   compressed_layer="$work/layer.tar.zst"
   layer_media_kind='layer.v1.tar+zstd'
 else
@@ -270,8 +301,9 @@ config = blob('config.v1+json', {
                 'ATRUST_STATE_DIR=/root/.atrust-lite', 'ATRUST_AUTO_DETECT_IPTABLES=1',
                 'ATRUST_SOCKS_GATE_SELF_MANAGE=1', 'ATRUST_HELPER_REQUIRE_TOKEN=1',
                 'ATRUST_DNS_FACADE_SELF_REDIRECT=0', 'ATRUST_SOCKS_IO_TIMEOUT_SECONDS=660',
-                'ATRUST_AGENT_MALLOC_ARENA_MAX=2', 'ATRUST_AGENT_MALLOC_MMAP_THRESHOLD=131072',
+                'ATRUST_AGENT_MALLOC_ARENA_MAX=2', 'ATRUST_AGENT_MALLOC_MMAP_THRESHOLD=16384',
                 'ATRUST_AGENT_MALLOC_TRIM_THRESHOLD=131072', 'ATRUST_AGENT_MALLOC_TOP_PAD=65536',
+                'ATRUST_XTUNNEL_MALLOC_ARENA_MAX=2',
                 'ATRUST_LOG_TRIM_ENABLED=1',
                 'ECHACK_NOWARN=1'],
         'Volumes': {'/root': {}, '/usr/share/sangfor/.aTrust': {}}

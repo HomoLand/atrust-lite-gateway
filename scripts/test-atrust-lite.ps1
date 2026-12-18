@@ -703,7 +703,10 @@ foreach ($needle in @('copy_xtables_plugins', '/usr/lib/x86_64-linux-gnu/xtables
   Assert-Contains $initRuntime $needle "initializer must stage xtables dependencies: $needle"
 }
 foreach ($needle in @('--from-root', '--atrust-deb', '--atrust-url', '--sha256', '--accept-upstream-license',
-  '--compression', 'zstd -19 -T0 --rm', 'layer.v1.tar+zstd', '--experimental-headless-shims', 'apply_headless_shims',
+  '--compression', 'zstd -19 --long=27 -T0 --rm', 'zstd-ultra', 'zstd --ultra -22 --long=27 -T0 --rm',
+  'layer.v1.tar+zstd', '--experimental-headless-shims', 'apply_headless_shims',
+  'libQtSolutions_Service-head.so', 'libgio-2.0.so.0', 'libgobject-2.0.so.0', 'libmalloc_trim.so',
+  '--experimental-prune-dead-libs', 'prune_dead_sangfor_libs',
   '--experimental-prune-plugins', 'prune_unused_sangfor_files', 'prune_gconv_modules',
   'prune_unreferenced_system_libs', 'dedupe_merged_usr_libs', 'gzip -n -9',
   'copy_xtables_plugins', 'build-atrust-lite-supervisor.sh', 'copy_non_glibc_deps', 'libxt_mark.so', 'libxt_multiport.so',
@@ -711,15 +714,20 @@ foreach ($needle in @('--from-root', '--atrust-deb', '--atrust-url', '--sha256',
   'oci-layout', 'index.json', 'blobs/sha256', 'diff_ids', 'Entrypoint', 'WorkingDir', 'StopSignal', 'Volumes',
   'ATRUST_AUTO_DETECT_IPTABLES=1', 'ATRUST_SOCKS_GATE_SELF_MANAGE=1', 'ATRUST_HELPER_REQUIRE_TOKEN=1',
   'ATRUST_DNS_FACADE_SELF_REDIRECT=0', 'ATRUST_SOCKS_IO_TIMEOUT_SECONDS=660',
-  'ATRUST_AGENT_MALLOC_MMAP_THRESHOLD=131072', 'ATRUST_AGENT_MALLOC_TRIM_THRESHOLD=131072',
-  'ATRUST_AGENT_MALLOC_TOP_PAD=65536')) {
+  'ATRUST_AGENT_MALLOC_MMAP_THRESHOLD=16384', 'ATRUST_AGENT_MALLOC_TRIM_THRESHOLD=131072',
+  'ATRUST_AGENT_MALLOC_TOP_PAD=65536', 'ATRUST_XTUNNEL_MALLOC_ARENA_MAX=2')) {
   Assert-Contains $buildOci $needle "OCI build invariant missing: $needle"
 }
 Assert-NotContains $buildOci 'ATRUST_XTUNNEL_NO_WATCHDOG' 'OCI build must leave ATRUST_XTUNNEL_NO_WATCHDOG opt-in'
+Assert-NotContains $buildOci 'ATRUST_AGENT_MALLOC_TRIM_INTERVAL_SECONDS' 'OCI build must leave ATRUST_AGENT_MALLOC_TRIM_INTERVAL_SECONDS opt-in'
 Assert-Before $buildOci 'apply_headless_shims "$experimental_headless_shims"' 'prune_unreferenced_system_libs "$root" "$supervisor"' 'headless shims must be applied before BFS library pruning'
-foreach ($needle in @('libaTrustEnvReportor.so', 'libaTrustEnvChecker.so', 'libeaio_stub.so', 'libAuthCore.a', 'engines-3', 'ossl-modules', 'has_bundled_openssl11')) {
+Assert-Before $buildOci 'prune_dead_sangfor_libs "$root"' 'prune_unreferenced_system_libs "$root" "$supervisor"' 'dead Sangfor lib pruning must run before BFS library pruning'
+foreach ($needle in @('libaTrustEnvReportor.so', 'libaTrustEnvChecker.so', 'libeaio_stub.so', 'libDefenserUpdate.so',
+  'prune_dead_sangfor_libs', 'libnss3.so', 'gtk_launch', 'st_mtime_ns', 'os.replace',
+  'libAuthCore.a', 'engines-3', 'ossl-modules', 'has_bundled_openssl11')) {
   Assert-Contains $initRuntime $needle "runtime slimming invariant missing: $needle"
 }
+Assert-NotContains $initRuntime 'dmidecode_processor_tool' 'prune_dead_sangfor_libs must not remove dmidecode_processor_tool'
 Assert-NotContains $initRuntime '"libQt5*"' 'prune_unreferenced_system_libs must not blanket-allowlist libQt5*'
 Assert-NotContains $buildOci 'gzip -n -1' 'OCI build must use gzip -n -9 instead of -1'
 Assert-Before $buildOci 'rm -rf "$root/root"' 'tar --numeric-owner' 'scrub runtime state before packing'
@@ -732,7 +740,8 @@ Assert-NotContains $supervisor 'Command::new(&self.cfg.health_dns_query_bin)' 'D
 foreach ($needle in @('ATRUST_HELPER_REQUIRE_TOKEN', 'ATRUST_DNS_FACADE_DOMAINS', 'ATRUST_DNS_FACADE_MAX_WORKERS',
   'ATRUST_DNS_FACADE_SELF_REDIRECT', 'query_dns_udp', 'ATRUST_SOCKS_GATE_SELF_MANAGE', 'SOCKS_GATE_OPEN',
   'set_socks_gate(false)', 'socksGate', 'dnsFacade', 'ATRUST_XTUNNEL_GOMEMLIMIT', 'ATRUST_XTUNNEL_GOGC',
-  'ATRUST_XTUNNEL_NO_WATCHDOG', 'ATRUST_AGENT_MALLOC_MMAP_THRESHOLD', 'ATRUST_AGENT_MALLOC_TRIM_THRESHOLD',
+  'ATRUST_XTUNNEL_NO_WATCHDOG', 'ATRUST_XTUNNEL_MALLOC_ARENA_MAX', 'ATRUST_AGENT_MALLOC_TRIM_INTERVAL_SECONDS',
+  'ATRUST_AGENT_MALLOC_MMAP_THRESHOLD', 'ATRUST_AGENT_MALLOC_TRIM_THRESHOLD',
   'ATRUST_AGENT_MALLOC_TOP_PAD', 'SIGKILL')) {
   Assert-Contains $supervisor $needle "supervisor invariant missing: $needle"
 }
@@ -759,11 +768,23 @@ foreach ($doc in @($readme, $design)) {
   Assert-Contains $doc '--experimental-prune-plugins' 'document experimental plugin pruning'
   Assert-Contains $doc '--compression' 'document OCI compression selector'
   Assert-Contains $doc 'zstd' 'document zstd OCI layer compression'
+  Assert-Contains $doc 'zstd-ultra' 'document zstd-ultra OCI layer compression'
+  Assert-Contains $doc '--long=27' 'document zstd long-range dictionary window'
+  Assert-Contains $doc '--experimental-prune-dead-libs' 'document experimental dead Sangfor library pruning'
   Assert-Contains $doc '--experimental-headless-shims' 'document experimental headless shims'
+  Assert-Contains $doc 'libQtSolutions_Service-head.so' 'document Service headless shim'
+  Assert-Contains $doc 'libgio-2.0.so.0' 'document GIO headless shim'
+  Assert-Contains $doc 'libgobject-2.0.so.0' 'document GObject headless shim'
+  Assert-Contains $doc 'libmalloc_trim.so' 'document optional malloc_trim preload shim'
   Assert-Contains $doc 'libaTrustEnvReportor.so' 'document protected compliance plugin'
   Assert-Contains $doc 'ATRUST_XTUNNEL_NO_WATCHDOG' 'document opt-in watchdog disable flag'
-  Assert-Contains $doc 'ATRUST_AGENT_MALLOC_MMAP_THRESHOLD' 'document agent malloc mmap threshold'
+  Assert-Contains $doc 'ATRUST_XTUNNEL_MALLOC_ARENA_MAX' 'document xtunnel malloc arena cap'
+  Assert-Contains $doc 'ATRUST_AGENT_MALLOC_MMAP_THRESHOLD=16384' 'document tuned agent malloc mmap threshold'
+  Assert-Contains $doc 'ATRUST_AGENT_MALLOC_TRIM_INTERVAL_SECONDS' 'document opt-in agent malloc_trim interval'
   Assert-Contains $doc '/metrics' 'document Prometheus metrics endpoint'
 }
+
+Assert-Contains (Read-RepoText 'scripts/experimental/headless_gio.c') 'g_set_error_literal' 'GIO headless stub must populate GLib GError on NULL/FALSE returns'
+Assert-Contains (Read-RepoText 'scripts/experimental/build-headless-shims.sh') 'libglib-2' 'GIO headless stub build must link against libglib-2.0.so.0'
 
 Write-Host "aTrust lite runtime invariants passed"

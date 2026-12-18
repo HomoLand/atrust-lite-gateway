@@ -110,6 +110,52 @@ prune_unused_sangfor_files() {
   find "${bin_dir}" -maxdepth 1 \( -type f -o -type l \) -name 'libtcmalloc.so*' -exec rm -f -- {} +
 }
 
+prune_dead_sangfor_libs() {
+  local root="$1"
+  local bin_dir="${root}/usr/share/sangfor/aTrust/resources/bin"
+  [[ -d "${bin_dir}" ]] || return 0
+  local entry target removed=0 saved_bytes=0 file_bytes
+  for entry in \
+    libnss3.so \
+    libfreeblpriv3.so \
+    libnssckbi.so \
+    libssl3.so \
+    libnspr4.so \
+    libsoftokn3.so \
+    libsmime3.so \
+    libnssutil3.so \
+    libnssdbm3.so \
+    libplc4.so \
+    libplds4.so \
+    libfreebl3.so \
+    libSkfApi.so \
+    pkcs11.so \
+    libp11.so.3 \
+    libp11.so.3.5.0 \
+    skf.so \
+    libaTrustControllerCheck.so \
+    libfruit.so \
+    libip4tc.so.0 \
+    libQtSolutions_LockedFile-head.so \
+    libsfcore.a \
+    gtk_launch; do
+    target="${bin_dir}/${entry}"
+    if [[ -f "${target}" || -L "${target}" ]]; then
+      file_bytes=0
+      if [[ -f "${target}" && ! -L "${target}" ]]; then
+        file_bytes="$(stat -c '%s' -- "${target}" 2>/dev/null || echo 0)"
+      fi
+      rm -f -- "${target}"
+      removed=$((removed + 1))
+      saved_bytes=$((saved_bytes + file_bytes))
+    fi
+  done
+  if ((removed > 0)); then
+    awk -v count="${removed}" -v bytes="${saved_bytes}" \
+      'BEGIN { printf "experimental-prune-dead-libs: removed %d dead Sangfor file(s) (%.2f MiB raw)\n", count, bytes / (1024 * 1024) }' >&2
+  fi
+}
+
 prune_gconv_modules() {
   local root="$1"
   local dir entry base
@@ -153,7 +199,15 @@ def sha256_file(path: pathlib.Path) -> str:
             h.update(chunk)
     return h.hexdigest()
 
+def is_elf(path: pathlib.Path) -> bool:
+    try:
+        with path.open("rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
 count = 0
+elf_aligned = 0
 saved_bytes = 0
 for lib_file in sorted(lib_dir.rglob("*")):
     if lib_file.is_symlink() or not lib_file.is_file():
@@ -162,19 +216,32 @@ for lib_file in sorted(lib_dir.rglob("*")):
     usr_file = usr_dir / rel
     if usr_file.is_symlink() or not usr_file.is_file():
         continue
-    lib_size = lib_file.stat().st_size
-    if lib_size != usr_file.stat().st_size:
-        continue
-    if sha256_file(lib_file) != sha256_file(usr_file):
+    lib_st = lib_file.stat()
+    usr_st = usr_file.stat()
+    if lib_st.st_ino == usr_st.st_ino and lib_st.st_dev == usr_st.st_dev:
         continue
     rel_target = os.path.relpath(usr_file, lib_file.parent)
-    lib_file.unlink()
-    lib_file.symlink_to(rel_target)
-    count += 1
-    saved_bytes += lib_size
+    if lib_st.st_size == usr_st.st_size and sha256_file(lib_file) == sha256_file(usr_file):
+        lib_file.unlink()
+        lib_file.symlink_to(rel_target)
+        count += 1
+        saved_bytes += lib_st.st_size
+    elif is_elf(lib_file) and is_elf(usr_file):
+        # Consolidate Debian patch-skewed regular ELF copies (e.g. libc.so.6).
+        # Keep the newer mtime; on tie keep the /lib side.
+        if lib_st.st_mtime_ns >= usr_st.st_mtime_ns:
+            os.replace(lib_file, usr_file)
+            saved_bytes += usr_st.st_size
+        else:
+            lib_file.unlink()
+            saved_bytes += lib_st.st_size
+        lib_file.symlink_to(rel_target)
+        count += 1
+        elf_aligned += 1
 
 if count:
-    print(f"deduped {count} merged-/usr library file(s) ({saved_bytes / (1024 * 1024):.2f} MiB raw)", file=sys.stderr)
+    suffix = f" ({elf_aligned} ELF patch-aligned)" if elf_aligned else ""
+    print(f"deduped {count} merged-/usr library file(s){suffix} ({saved_bytes / (1024 * 1024):.2f} MiB raw)", file=sys.stderr)
 PY
 }
 
@@ -202,7 +269,7 @@ prune_experimental_plugins() {
     target=""
     if [[ -f "${plugin_dir}/${name}" || -L "${plugin_dir}/${name}" ]]; then
       target="${plugin_dir}/${name}"
-    elif [[ ( "${name}" == "libApprovalSDK.so" || "${name}" == "libeaio_stub.so" ) && ( -f "${bin_dir}/${name}" || -L "${bin_dir}/${name}" ) ]]; then
+    elif [[ ( "${name}" == "libApprovalSDK.so" || "${name}" == "libeaio_stub.so" || "${name}" == "libDefenserUpdate.so" ) && ( -f "${bin_dir}/${name}" || -L "${bin_dir}/${name}" ) ]]; then
       target="${bin_dir}/${name}"
     fi
     if [[ -n "${target}" ]]; then

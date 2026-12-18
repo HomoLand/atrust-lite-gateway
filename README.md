@@ -262,18 +262,27 @@ binaries and `libAuthCore.a`, trimming `gconv` modules, pruning unreferenced
 system libraries outside the narrow `DT_NEEDED`/`dlopen` allowlist—allowing
 unused OpenSSL 3 libraries, `engines-3`, `ossl-modules`, and shadowed system
 `libcrypto.so.1.1` to be reclaimed when bundled OpenSSL 1.1 is present—and
-deduplicating merged-`/usr` copies) and packs the layer with `gzip -n -9` by
-default. Pass `--compression zstd` to compress with `zstd -19 -T0`
-(`application/vnd.oci.image.layer.v1.tar+zstd`, natively supported by PVE 9.1).
+deduplicating merged-`/usr` `/lib` copies, including patch-skewed regular ELF
+pairs by keeping the newer `mtime`, or `/lib` on tie) and packs the layer with
+`gzip -n -9` by default. Pass `--compression zstd` for `zstd -19 --long=27 -T0`
+or `--compression zstd-ultra` for `zstd --ultra -22 --long=27 -T0` (both emit
+`application/vnd.oci.image.layer.v1.tar+zstd`, natively supported by PVE 9.1).
 
-To opt into removing non-core vendor plugins, pass
-`--experimental-prune-plugins <comma-separated-so-names>` (core plugins,
-including compliance plugins `libaTrustEnvReportor.so` and
-`libaTrustEnvChecker.so`, are always protected; pruning `libEAIOSDKWrapper.so`
-also removes its exclusive `libeaio_stub.so` dependency). To opt into replacing
-GUI/ICU/X11 libraries with local headless replacement `.so` shims before BFS
-pruning (so orphaned `libQt5Widgets`/`libQt5Gui`/`libGL*`/font libraries
-cascade-prune), pass `--experimental-headless-shims <dir>`.
+To opt into removing verified-dead legacy Sangfor libraries (`resources/bin/`
+NSS/NSPR, UKey/PKCS#11, orphaned libs, and `gtk_launch`), pass
+`--experimental-prune-dead-libs`. To opt into removing non-core vendor plugins,
+pass `--experimental-prune-plugins <comma-separated-so-names>` (core and
+compliance plugins—including `libaTrustEnvReportor.so` and
+`libaTrustEnvChecker.so`—are always protected; optional `libDefenserUpdate.so`
+may be pruned explicitly, and pruning `libEAIOSDKWrapper.so` also removes its
+exclusive `libeaio_stub.so` dependency). To opt into replacing GUI/ICU/X11/GLib
+libraries with local headless replacement `.so` shims before BFS pruning (so
+orphaned `libQt5Widgets`/`libQt5Gui`/`libQt5Network`/`libGL*`/font/GIO
+libraries cascade-prune), pass `--experimental-headless-shims <dir>`. Supported
+artifacts include `libQtSolutions_SingleApplication-head.so`,
+`libQtSolutions_Service-head.so`, `libicudata.so.72.1`, `libX11.so.6`,
+`libXtst.so.6`, `libgio-2.0.so.0`, `libgobject-2.0.so.0`, and optional preload
+helper `libmalloc_trim.so` (installed to `/opt/atrust-lite/libmalloc_trim.so`).
 
 `--atrust-url <https-url>` can replace `--atrust-deb`. Import the local
 `dist/atrust-lite-oci.tar` (or `--output` path) with PVE 9.1 `pct create` as
@@ -285,12 +294,14 @@ runs as PID 1 without systemd or a sidecar. Provision the root-only
 `ATRUST_HELPER_REQUIRE_TOKEN=1` (empty token returns HTTP 401),
 `ATRUST_SOCKS_GATE_SELF_MANAGE=1` (container INPUT rule),
 `ATRUST_DNS_FACADE_SELF_REDIRECT=0`, `ATRUST_SOCKS_IO_TIMEOUT_SECONDS=660`,
-`ATRUST_AGENT_MALLOC_ARENA_MAX=2`, `ATRUST_AGENT_MALLOC_MMAP_THRESHOLD=131072`,
+`ATRUST_AGENT_MALLOC_ARENA_MAX=2`, `ATRUST_AGENT_MALLOC_MMAP_THRESHOLD=16384`,
 `ATRUST_AGENT_MALLOC_TRIM_THRESHOLD=131072`, `ATRUST_AGENT_MALLOC_TOP_PAD=65536`,
-and `ATRUST_LOG_TRIM_ENABLED=1`. Optional `ATRUST_XTUNNEL_NO_WATCHDOG` stays off
-by default (opt-in only; lets the supervisor own tunnel health without spawning
-a redundant watchdog child, and should be re-verified after upstream upgrades).
-Restrict helper HTTP to a trusted management network.
+`ATRUST_XTUNNEL_MALLOC_ARENA_MAX=2`, and `ATRUST_LOG_TRIM_ENABLED=1`. Optional
+`ATRUST_XTUNNEL_NO_WATCHDOG` and `ATRUST_AGENT_MALLOC_TRIM_INTERVAL_SECONDS`
+stay off by default (opt-in only; `ATRUST_XTUNNEL_NO_WATCHDOG` should be
+re-verified after upstream upgrades, and `malloc_trim` periodic trimming uses
+`/opt/atrust-lite/libmalloc_trim.so` when installed). Restrict helper HTTP to a
+trusted management network.
 
 For operator commands use `-PveHost <ssh-host> -Ctid <id>` together, or set
 `ATRUST_LITE_PVE_HOST` and `ATRUST_LITE_PVE_CTID`. The SSH host needs Python 3
