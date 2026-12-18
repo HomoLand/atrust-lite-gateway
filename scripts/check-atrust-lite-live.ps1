@@ -13,13 +13,18 @@ $ErrorActionPreference = "Stop"
 
 $ssh = Resolve-AtrustLiteSsh -HostName $HostName -User $User -IdentityFile $IdentityFile -PveHost $PveHost -Ctid $Ctid
 $prelude = Get-AtrustLiteRemotePrelude -Ssh $ssh
+$statusRequest = if ($Expect -eq "Connected") {
+  "atrust_helper_request GET /status?refresh=1"
+} else {
+  "atrust_helper_request GET /status"
+}
 
 $remoteScript = @"
 set -euo pipefail
 $prelude
 
 echo "== helper-status =="
-atrust_helper_request GET /status
+$statusRequest
 
 echo "== runtime-mode =="
 atrust_runtime_mode

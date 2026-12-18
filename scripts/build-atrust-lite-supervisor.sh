@@ -125,7 +125,9 @@ if [[ -n "${RUNTIME_ROOT}" ]]; then
 fi
 
 mkdir -p "$(dirname "${OUTPUT}")"
+# Compile with sibling modules under supervisor/ (e.g. #[path = "supervisor/*.rs"] and control_ui.html).
 rustc --edition=2021 -C opt-level=z -C strip=symbols \
+  -C lto=thin -C codegen-units=1 -C panic=abort \
   "${link_args[@]}" \
   -o "${OUTPUT}" \
   "${SOURCE}"

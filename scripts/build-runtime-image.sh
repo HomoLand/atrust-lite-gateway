@@ -152,7 +152,11 @@ if [[ -n "${SUPERVISOR_BIN}" ]]; then
   install -m 0755 "${SUPERVISOR_BIN}" "${ROOT_DIR}/opt/atrust-lite/atrust-lite-supervisor"
 else
   need_cmd rustc
+  [[ -f "${REPO_ROOT}/scripts/build-atrust-lite-supervisor.sh" ]] || fail "missing supervisor builder script: ${REPO_ROOT}/scripts/build-atrust-lite-supervisor.sh"
+  [[ -f "${REPO_ROOT}/scripts/atrust-lite-supervisor.rs" ]] || fail "missing supervisor source: ${REPO_ROOT}/scripts/atrust-lite-supervisor.rs"
+  [[ -d "${REPO_ROOT}/scripts/supervisor" ]] || fail "missing supervisor module directory: ${REPO_ROOT}/scripts/supervisor"
   bash "${REPO_ROOT}/scripts/build-atrust-lite-supervisor.sh" \
+    --source "${REPO_ROOT}/scripts/atrust-lite-supervisor.rs" \
     --runtime-root "${ROOT_DIR}" \
     --output "${ROOT_DIR}/opt/atrust-lite/atrust-lite-supervisor"
 fi

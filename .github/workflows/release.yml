@@ -30,6 +30,7 @@ jobs:
                 -o /tmp/atrust-lite-supervisor-tests
               /tmp/atrust-lite-supervisor-tests
               rustc --edition=2021 -C opt-level=z -C strip=symbols \
+                -C lto=thin -C codegen-units=1 -C panic=abort \
                 -o dist/atrust-lite-supervisor \
                 scripts/atrust-lite-supervisor.rs
             '

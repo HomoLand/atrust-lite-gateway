@@ -13,6 +13,7 @@ fi
 
 dns_host="${ATRUST_BOOTSTRAP_DNS_PRIMARY:-}"
 dns_port="${ATRUST_DNS_FACADE_PORT:-}"
+self_redirect="${ATRUST_DNS_FACADE_SELF_REDIRECT:-0}"
 
 iptables -t nat -N "${CHAIN}" >/dev/null 2>&1 || true
 while rule_number="$(
@@ -22,6 +23,11 @@ while rule_number="$(
   iptables -t nat -D OUTPUT "${rule_number}"
 done
 iptables -t nat -F "${CHAIN}"
+
+case "${self_redirect,,}" in
+  1|true|yes|on) ;;
+  *) exit 0 ;;
+esac
 
 if [[ -z "${dns_port}" ]]; then
   exit 0

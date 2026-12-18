@@ -13,9 +13,13 @@ paths initialize the aTrust runtime locally from a user-provided official
 
 ## Included
 
-- `scripts/atrust-lite-supervisor.rs`: Rust supervisor, helper API, SMS flow,
-  aTrust Core/Xtunnel lifecycle, stale-session watchdog, optional in-tunnel
-  keepalive, and embedded SOCKS5.
+- `scripts/atrust-lite-supervisor.rs` and `scripts/supervisor/`: modular
+  zero-crate Rust supervisor (`config`, `control`, `dns`, `metrics`, `reactor`,
+  `sdk`, `sys_linux`, `tls`, and embedded `<5 KB` `control_ui.html`), compiled
+  directly with `rustc` (`-C lto=thin -C codegen-units=1 -C panic=abort`). It
+  runs the helper API, SMS flow, aTrust Core/Xtunnel lifecycle, stale-session
+  watchdog, optional in-tunnel keepalive, Prometheus `/metrics`, optional alert
+  webhooks, and a single-threaded level-triggered `epoll` SOCKS5 + DNS reactor.
 - `scripts/init-atrust-runtime.sh`: local-only initializer that extracts a
   licensed upstream aTrust `.deb` into a minimal runtime root.
 - `scripts/build-runtime-image.sh`: local Docker image build wrapper.
@@ -155,10 +159,26 @@ ATRUST_KEEPALIVE_TIMEOUT_SECONDS=8
 ```
 
 The embedded SOCKS server defaults to 256 external clients, a 10-second
-incomplete-handshake timeout, and a 120-second idle relay timeout. These can be
+incomplete-handshake timeout, and a 660-second idle relay timeout. These can be
 overridden with `ATRUST_SOCKS_MAX_CLIENTS`,
 `ATRUST_SOCKS_HANDSHAKE_TIMEOUT_SECONDS`, and
 `ATRUST_SOCKS_IO_TIMEOUT_SECONDS` in the same runtime environment file.
+
+SOCKS5 domain lookups query the tunnel resolver directly (with `/etc/hosts`
+support, single-flight coalescing, and a bounded short-TTL micro-cache),
+avoiding the need for local self-redirect DNAT on normal traffic.
+
+Optional edge alert webhooks can be configured with `ATRUST_ALERT_WEBHOOK_URL`,
+`ATRUST_ALERT_WEBHOOK_TOKEN`, and `ATRUST_ALERT_COOLDOWN_SECONDS` (default
+`900`). The control plane serves a lightweight `<5 KB` mobile-friendly Web MFA
+console on `/` and `/ui` when `ATRUST_HELPER_WEB_UI=1` (default on; token is
+held only in browser `sessionStorage`, never `localStorage`).
+
+The control plane keeps `/status` non-blocking by returning the latest cached
+snapshot; append `?refresh=1` for a live refresh. Concurrent mutating actions
+return HTTP `409 Conflict`, and `/submit-sms` rate-limits bursts with HTTP
+`429 Too Many Requests`. Authenticated Prometheus/OpenMetrics output is served
+at `GET /metrics`.
 
 If aTrust's resolver intentionally returns no address for a company hostname
 that is nevertheless reachable through the tunnel, the embedded SOCKS server
@@ -173,17 +193,20 @@ ATRUST_SOCKS_FALLBACK_DOMAINS=internal.example.com,corp.example.net
 ```
 
 When the gateway has a local DNS facade on a non-standard port, keep the
-chroot resolver off LAN DNS interception and install an idempotent OUTPUT DNAT
-before the supervisor starts:
+chroot resolver off LAN DNS interception. If local OUTPUT interception is
+explicitly required, set `ATRUST_DNS_FACADE_SELF_REDIRECT=1` (defaults to `0`)
+to install an idempotent OUTPUT DNAT before the supervisor starts:
 
 ```dotenv
 ATRUST_BOOTSTRAP_DNS_PRIMARY=192.0.2.10
 ATRUST_BOOTSTRAP_DNS_SECONDARY=192.0.2.10
 ATRUST_DNS_FACADE_PORT=5354
+ATRUST_DNS_FACADE_SELF_REDIRECT=0
 ```
 
 Both resolver addresses should be the facade host. The redirect is disabled
-when `ATRUST_DNS_FACADE_PORT` is unset.
+when `ATRUST_DNS_FACADE_SELF_REDIRECT` is off or `ATRUST_DNS_FACADE_PORT` is
+unset.
 
 The host installer also enables an hourly log-prune timer. Closed aTrust logs
 are retained for at most 7 days and capped at 256 MiB; supervisor state logs
@@ -234,6 +257,13 @@ sudo bash scripts/build-oci-tar.sh --atrust-deb ./aTrustInstaller_amd64.deb \
 sudo bash scripts/build-oci-tar.sh --from-root /opt/atrust-lite-host-root
 ```
 
+`build-oci-tar.sh` applies zero-risk slimming (removing known-unmapped GUI/tool
+binaries, trimming `gconv` modules, pruning unreferenced system libraries outside
+the `DT_NEEDED`/`dlopen` allowlist, and deduplicating merged-`/usr` copies) and
+packs the layer with `gzip -n -9`. To opt into removing non-core vendor plugins,
+pass `--experimental-prune-plugins <comma-separated-so-names>` (core plugins are
+always protected).
+
 `--atrust-url <https-url>` can replace `--atrust-deb`. Import the local
 `dist/atrust-lite-oci.tar` (or `--output` path) with PVE 9.1 `pct create` as
 an **unprivileged OCI LXC**. Provide `/dev/net/tun`, network administration
@@ -241,9 +271,11 @@ inside the container, and persistent storage for `/root` and
 `/usr/share/sangfor/.aTrust`. Keep the archive private. The Rust supervisor
 runs as PID 1 without systemd or a sidecar. Provision the root-only
 `/root/.atrust-lite/helper.env` after import. The image sets
-`ATRUST_HELPER_REQUIRE_TOKEN=1` (empty token returns HTTP 401) and
-`ATRUST_SOCKS_GATE_SELF_MANAGE=1` (container INPUT rule). Both default off
-outside the image. Restrict helper HTTP to a trusted management network.
+`ATRUST_HELPER_REQUIRE_TOKEN=1` (empty token returns HTTP 401),
+`ATRUST_SOCKS_GATE_SELF_MANAGE=1` (container INPUT rule),
+`ATRUST_DNS_FACADE_SELF_REDIRECT=0`, `ATRUST_SOCKS_IO_TIMEOUT_SECONDS=660`,
+`ATRUST_AGENT_MALLOC_ARENA_MAX=2`, and `ATRUST_LOG_TRIM_ENABLED=1`. Restrict
+helper HTTP to a trusted management network.
 
 For operator commands use `-PveHost <ssh-host> -Ctid <id>` together, or set
 `ATRUST_LITE_PVE_HOST` and `ATRUST_LITE_PVE_CTID`. The SSH host needs Python 3
@@ -253,15 +285,18 @@ for DHCP or to override the static address from `pct config`.
 ### Embedded DNS facade
 
 Set `ATRUST_DNS_FACADE_PORT` above zero and `ATRUST_DNS_FACADE_DOMAINS` to a
-comma- or whitespace-separated suffix list to enable UDP and TCP. No cache is
-kept. Set `ATRUST_DNS_FACADE_ALLOWED_CLIENTS` to the allowed IPv4 addresses
-(empty permits all). Other `ATRUST_DNS_FACADE_` settings and defaults:
-`BIND=0.0.0.0`, `UPSTREAM_HOST=198.18.255.1`, `UPSTREAM_PORT=53`, `TTL=5`,
-`TIMEOUT_MS=1000`, `MAX_WORKERS=64`, `ALLOW_FAKE_IP=0` and `SELF_REDIRECT=0`.
-Only private IPv4 answers are returned unless fake-IP space is enabled.
-For self-redirect, set `ATRUST_BOOTSTRAP_DNS_PRIMARY` to a local IPv4 address
-served by the facade, distinct from the upstream on port 53. Include local
-clients in the allowlist. Restart to change networking or listener settings.
+comma- or whitespace-separated suffix list to enable UDP and TCP inside the
+`epoll` reactor. Concurrent identical queries share a single upstream flight
+(single-flight) and successful `A`/`NXDOMAIN` replies use a bounded short-TTL
+micro-cache (up to 1024 entries, capped by `ATRUST_DNS_FACADE_TTL`). Set
+`ATRUST_DNS_FACADE_ALLOWED_CLIENTS` to the allowed IPv4 addresses (empty permits
+all). Other `ATRUST_DNS_FACADE_` settings and defaults: `BIND=0.0.0.0`,
+`UPSTREAM_HOST=198.18.255.1`, `UPSTREAM_PORT=53`, `TTL=5`, `TIMEOUT_MS=1000`,
+`MAX_WORKERS=64`, `ALLOW_FAKE_IP=0` and `SELF_REDIRECT=0`. Only private IPv4
+answers are returned unless fake-IP space is enabled. For self-redirect, set
+`ATRUST_BOOTSTRAP_DNS_PRIMARY` to a local IPv4 address served by the facade,
+distinct from the upstream on port 53, and include local clients in the
+allowlist. Restart to change networking or listener settings.
 
 ## Operator Commands
 
@@ -287,6 +322,8 @@ Direct helper API calls are also supported from any shell on the gateway:
 ```bash
 token="$(awk -F= '/^ATRUST_HELPER_TOKEN=/{print $2}' /srv/atrust-vpn/root/.atrust-lite/helper.env)"
 curl -fsS -H "Authorization: Bearer ${token}" http://127.0.0.1:54680/status
+curl -fsS -H "Authorization: Bearer ${token}" "http://127.0.0.1:54680/status?refresh=1"
+curl -fsS -H "Authorization: Bearer ${token}" http://127.0.0.1:54680/metrics
 curl -fsS -X POST -H "Authorization: Bearer ${token}" http://127.0.0.1:54680/connect
 curl -fsS -X POST -H "Authorization: Bearer ${token}" \
   -d '{"smsCode":"123456"}' http://127.0.0.1:54680/submit-sms

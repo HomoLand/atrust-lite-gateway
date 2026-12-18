@@ -43,7 +43,13 @@ function Assert-Before {
   }
 }
 
-$supervisor = Read-RepoText "scripts\atrust-lite-supervisor.rs"
+$supervisorMain = Read-RepoText "scripts\atrust-lite-supervisor.rs"
+$supervisorModuleFiles = Get-ChildItem -LiteralPath (Join-Path $repoRoot "scripts\supervisor") -Filter "*.rs" -File | Sort-Object Name
+$supervisorModules = @($supervisorModuleFiles | ForEach-Object { Get-Content -Raw -Encoding UTF8 -LiteralPath $_.FullName })
+$supervisor = (@($supervisorMain) + $supervisorModules) -join "`n"
+$controlUiPath = Join-Path $repoRoot "scripts\supervisor\control_ui.html"
+$controlUi = Get-Content -Raw -Encoding UTF8 -LiteralPath $controlUiPath
+$controlUiBytes = (Get-Item -LiteralPath $controlUiPath).Length
 $deploy = Read-RepoText "scripts\deploy-atrust-lite.ps1"
 $doctor = Read-RepoText "scripts\doctor-atrust-lite.sh"
 $buildImagePs = Read-RepoText "scripts\build-atrust-lite-image.ps1"
@@ -73,6 +79,7 @@ $design = Read-RepoText "docs\design.md"
 
 $publicText = @(
   $supervisor,
+  $controlUi,
   $deploy,
   $doctor,
   $buildImagePs,
@@ -287,6 +294,8 @@ Assert-Contains $buildImageSh "build-atrust-lite-supervisor.sh" `
   "local image build must use the runtime-compatible supervisor builder"
 Assert-Contains $buildSupervisor "rustc --edition=2021" `
   "supervisor builder must compile the Rust source directly"
+Assert-Contains $buildSupervisor "-C lto=thin -C codegen-units=1 -C panic=abort" `
+  "supervisor builder must enable size/code-gen optimizations"
 Assert-Contains $buildSupervisor 'link_args=(-L "native=${link_dir}")' `
   "supervisor builder must link against the runtime glibc baseline"
 Assert-Contains $buildSupervisor "version_gt" `
@@ -505,6 +514,10 @@ Assert-Contains $deploy "SystemMaxUse=64M" `
 
 Assert-Contains $dnsFacadeRedirect 'CHAIN="ATRUST_DNS_FACADE"' `
   "DNS facade redirect must use a dedicated idempotent chain"
+Assert-Contains $dnsFacadeRedirect 'self_redirect="${ATRUST_DNS_FACADE_SELF_REDIRECT:-0}"' `
+  "DNS facade redirect must be gated by ATRUST_DNS_FACADE_SELF_REDIRECT defaulting to 0"
+Assert-Before $dnsFacadeRedirect 'case "${self_redirect,,}" in' 'iptables -t nat -I OUTPUT 1' `
+  "DNS facade redirect must check self-redirect gate before installing OUTPUT DNAT"
 Assert-Contains $dnsFacadeRedirect 'iptables -t nat -D OUTPUT "${rule_number}"' `
   "DNS facade redirect must remove pre-existing jumps before reinstalling"
 Assert-Contains $dnsFacadeRedirect '-j DNAT --to-destination "${dns_host}:${dns_port}"' `
@@ -514,10 +527,18 @@ Assert-Contains $dnsFacadeRedirect 'iptables -t nat -I OUTPUT 1 -d "${dns_host}/
 
 Assert-Contains $supervisor "fn dlopen" `
   "Rust supervisor must load the aTrust SDK dynamically"
-Assert-Contains $supervisor "struct SocksServer" `
-  "Rust supervisor must own the SOCKS server lifecycle"
-Assert-Contains $supervisor "fn handle_socks_client" `
-  "Rust supervisor must implement SOCKS5 request handling"
+Assert-Contains $supervisor "pub(super) struct Reactor" `
+  "Rust supervisor must own the epoll data-plane reactor lifecycle"
+Assert-Contains $supervisor "epoll_create1" `
+  "Rust supervisor reactor must use Linux epoll"
+Assert-Contains $supervisor "epoll_ctl" `
+  "Rust supervisor reactor must manage socket interest via epoll_ctl"
+Assert-Contains $supervisor "epoll_wait" `
+  "Rust supervisor reactor must multiplex I/O via epoll_wait"
+Assert-Contains $supervisor "Phase::Hello | Phase::Request => match s.handshake()" `
+  "Rust supervisor reactor must implement SOCKS5 handshake handling"
+Assert-Contains $supervisor "other.stream.shutdown(Shutdown::Write)?" `
+  "Rust supervisor reactor must propagate TCP half-close with Shutdown::Write"
 Assert-Contains $supervisor 'write_socks_gate_state("open")' `
   "Rust supervisor must open the host SOCKS gate after SOCKS is ready"
 Assert-Contains $supervisor 'write_socks_gate_state("closed")' `
@@ -544,6 +565,10 @@ Assert-Contains $supervisor '"GET {} HTTP/1.1' `
   "Rust supervisor keepalive must send real HTTP traffic"
 Assert-Contains $supervisor "struct OpenSslApi" `
   "Rust supervisor must support HTTPS without a runtime curl process"
+Assert-Contains $supervisor "pub(super) struct SharedTlsContext" `
+  "Rust supervisor must share a read-only OpenSSL context across TLS callers"
+Assert-Contains $supervisor "OnceLock<Result<Arc<SharedTlsContext>, String>>" `
+  "Rust supervisor must initialize SharedTlsContext once"
 Assert-NotContains $supervisor "keepalive_curl_bin" `
   "Rust supervisor must not depend on runtime curl"
 Assert-Contains $supervisor "fn check_data_plane(&self)" `
@@ -556,10 +581,14 @@ Assert-Contains $supervisor "data-plane health failed" `
   "Rust supervisor must log data-plane health failures"
 Assert-Contains $supervisor "fn hard_reset_runtime(&mut self" `
   "Rust supervisor must retain a last-resort reset for explicit lifecycle failures"
-Assert-Contains $supervisor "preserving SDK session" `
-  "data-plane recovery must not discard a valid authenticated SDK session"
-Assert-Contains $supervisor "connect found stale SDK session" `
-  "connect must not return success for a stale SDK session with a broken data plane"
+Assert-Contains $supervisor "fn recover_if_due(&mut self)" `
+  "Rust supervisor must support in-place tunnel recovery"
+Assert-Contains $supervisor "self.stop_xtunnel();" `
+  "tunnel recovery must restart xtunnel without discarding a valid SDK session"
+Assert-Contains $supervisor "if current.connected {" `
+  "connect must check active SDK session state"
+Assert-Contains $supervisor "if self.data_plane_healthy {" `
+  "connect must not return connected without a healthy data plane"
 Assert-Contains $supervisor "disconnect could not verify SDK logout" `
   "disconnect must force-reset the runtime if SDK logout verification stalls"
 Assert-Contains $supervisor "ACTIVE_SOCKS_CLIENTS" `
@@ -568,11 +597,13 @@ Assert-Contains $supervisor 'ATRUST_SOCKS_MAX_CLIENTS", "256"' `
   "Rust supervisor must leave enough headroom for OpenClash reconnect bursts"
 Assert-Contains $supervisor "ATRUST_SOCKS_IO_TIMEOUT_SECONDS" `
   "Rust supervisor must bound idle SOCKS relay lifetime"
+Assert-Contains $supervisor 'env_value("ATRUST_SOCKS_IO_TIMEOUT_SECONDS", "660")' `
+  "Rust supervisor must default idle SOCKS relay timeout to 660 seconds"
 Assert-Contains $supervisor "ATRUST_SOCKS_FALLBACK_DNS" `
   "Rust supervisor must support an opt-in DNS-over-TLS fallback for empty SOCKS lookups"
 Assert-Contains $supervisor "TlsResponseMode::DnsFrame" `
   "Rust supervisor must use framed DNS over a certificate-verified TLS session"
-Assert-Contains $supervisor "dns_fallback.matches(host)" `
+Assert-Contains $supervisor "self.fallback.matches(&s.host)" `
   "Rust supervisor must restrict fallback DNS to explicitly allowlisted domains"
 Assert-Contains $supervisor '"ATRUST_SOCKS_HANDSHAKE_TIMEOUT_SECONDS",' `
   "Rust supervisor must expire incomplete SOCKS handshakes quickly"
@@ -580,10 +611,49 @@ Assert-Contains $supervisor 'self.socks_handshake_timeout_seconds = value.parse(
   "Rust supervisor must retain the ten-second SOCKS handshake fallback"
 Assert-Contains $supervisor "peer.ip().is_loopback()" `
   "Rust supervisor must reserve loopback health-probe access at client capacity"
-Assert-Contains $supervisor "rejected since previous log" `
-  "Rust supervisor must rate-limit SOCKS capacity rejection logs"
+Assert-Contains $supervisor "socks_client_allowed(" `
+  "Rust supervisor must enforce SOCKS client capacity with loopback exemption"
+Assert-Contains $supervisor "static TUNNEL_GENERATION: AtomicU64" `
+  "Rust supervisor must fence stale sessions and DNS callbacks with TUNNEL_GENERATION"
+Assert-Contains $supervisor "generation == TUNNEL_GENERATION.load(Ordering::Acquire)" `
+  "Rust supervisor must validate TUNNEL_GENERATION before permitting traffic"
+Assert-Contains $supervisor '("GET", "/metrics")' `
+  "Rust supervisor must expose Prometheus /metrics"
+Assert-Contains $supervisor 'metrics::render()' `
+  "Rust supervisor /metrics must render runtime and latency metrics"
+Assert-Contains $supervisor '("GET", "/status?refresh=1")' `
+  "Rust supervisor must support forced status refresh separate from cached /status"
+Assert-Contains $supervisor 'error(409, "operation in progress")' `
+  "Rust supervisor control plane must reject concurrent mutating operations with HTTP 409"
+Assert-Contains $supervisor 'error(429, "rate limit exceeded")' `
+  "Rust supervisor control plane must rate-limit SMS submissions with HTTP 429"
+Assert-Contains $supervisor 'AuthCredentials::try_load(&self.path)' `
+  "Rust supervisor control plane must hot-reload credentials per request and fail closed on read errors"
+Assert-Contains $supervisor 'control.credentials.read()' `
+  "Rust supervisor main loop must consume hot-reloaded credentials"
+Assert-Contains $supervisor 'include_str!("control_ui.html")' `
+  "Rust supervisor must embed the lightweight control UI"
+Assert-Contains $supervisor "ATRUST_HELPER_WEB_UI" `
+  "Rust supervisor must allow disabling the embedded Web UI"
+Assert-Contains $supervisor "ATRUST_ALERT_WEBHOOK_URL" `
+  "Rust supervisor must support optional edge alert webhooks"
+Assert-Contains $supervisor "struct Cache" `
+  "Rust supervisor DNS engine must maintain a bounded short-TTL micro-cache"
+Assert-Contains $supervisor "flights: HashMap<Key, Flight<W>>" `
+  "Rust supervisor DNS engine must coalesce concurrent lookups (single-flight)"
 Assert-NotContains $supervisor "DEFAULT_MICROSOCKS_BIN" `
   "Rust supervisor must not depend on microsocks"
+
+if ($controlUiBytes -gt 5120) {
+  throw "embedded control_ui.html must be <= 5120 bytes (actual: $controlUiBytes)"
+}
+Assert-NotContains $controlUi "localStorage" `
+  "embedded control_ui.html must not persist tokens in localStorage"
+if ($controlUi -match 'https?://' -or $controlUi -match '\b\d{1,3}(?:\.\d{1,3}){3}\b') {
+  throw "embedded control_ui.html must not contain hardcoded URLs or IP addresses"
+}
+Assert-Contains $controlUi "Bearer " `
+  "embedded control_ui.html must authenticate with a user-supplied Bearer token"
 
 Assert-Contains $vpnRun "atrust-lite-runtime:local" `
   "runner must default to the locally built runtime image"
@@ -605,6 +675,8 @@ Assert-Contains $socksGateSync '! -i lo -p tcp' `
   "host SOCKS gate must not block local loopback probes"
 Assert-Contains $liveCheck "embedded-socks" `
   "live check must verify embedded SOCKS"
+Assert-Contains $liveCheck 'atrust_helper_request GET /status?refresh=1' `
+  "live check must use /status?refresh=1 for Connected validation"
 Assert-Contains $liveCheck '$status.dataPlane.status -eq "healthy"' `
   "live check must fail connected validation when data-plane probes are unhealthy"
 Assert-Contains $disconnect "embedded SOCKS listener" `
@@ -621,18 +693,22 @@ foreach ($needle in @('copy_xtables_plugins', '/usr/lib/x86_64-linux-gnu/xtables
   Assert-Contains $initRuntime $needle "initializer must stage xtables dependencies: $needle"
 }
 foreach ($needle in @('--from-root', '--atrust-deb', '--atrust-url', '--sha256', '--accept-upstream-license',
-  'copy_xtables_plugins', 'build-atrust-lite-supervisor.sh', 'copy_non_glibc_deps', 'libxt_mark.so',
+  '--experimental-prune-plugins', 'prune_unused_sangfor_files', 'prune_gconv_modules',
+  'prune_unreferenced_system_libs', 'dedupe_merged_usr_libs', 'gzip -n -9',
+  'copy_xtables_plugins', 'build-atrust-lite-supervisor.sh', 'copy_non_glibc_deps', 'libxt_mark.so', 'libxt_multiport.so',
   'chroot "$root" "$loader"', 'libaTrustSDK.so', 'libaTrustCore.so', 'aTrustAgent', 'aTrustXtunnel-64',
   'oci-layout', 'index.json', 'blobs/sha256', 'diff_ids', 'Entrypoint', 'WorkingDir', 'StopSignal', 'Volumes',
-  'ATRUST_AUTO_DETECT_IPTABLES=1', 'ATRUST_SOCKS_GATE_SELF_MANAGE=1', 'ATRUST_HELPER_REQUIRE_TOKEN=1')) {
+  'ATRUST_AUTO_DETECT_IPTABLES=1', 'ATRUST_SOCKS_GATE_SELF_MANAGE=1', 'ATRUST_HELPER_REQUIRE_TOKEN=1',
+  'ATRUST_DNS_FACADE_SELF_REDIRECT=0', 'ATRUST_SOCKS_IO_TIMEOUT_SECONDS=660')) {
   Assert-Contains $buildOci $needle "OCI build invariant missing: $needle"
 }
+Assert-NotContains $buildOci 'gzip -n -1' 'OCI build must use gzip -n -9 instead of -1'
 Assert-Before $buildOci 'rm -rf "$root/root"' 'tar --numeric-owner' 'scrub runtime state before packing'
 Assert-NotContains $buildOci 'docker build' 'OCI layout must not require Docker'
 Assert-Before $supervisor 'let cfg = Config::load();' 'configure_runtime_from_env(&cfg)' 'load startup config before network initialization'
 Assert-Before $supervisor 'configure_runtime_from_env(&cfg)' 'Supervisor::new(cfg)' 'pass the initialized config into the supervisor'
-Assert-Before $supervisor 'DnsFacade::start(&self.cfg)' 'install_dns_redirect(ip,' 'bind DNS before installing DNAT'
-Assert-Before ($supervisor -replace '\s+', ' ') '!running.load(Ordering::SeqCst) || (!peer_is_loopback && !SOCKS_GATE_OPEN.load(Ordering::SeqCst))' 'match connect_target(' 'recheck the gate before SOCKS CONNECT'
+Assert-Before $supervisor 'Reactor::start(&self.cfg)' 'install_dns_redirect(ip,' 'bind DNS inside reactor before installing DNAT'
+Assert-Before ($supervisor -replace '\s+', ' ') 'Ok(true) => { if !s.valid() { return; }' 'self.hosts.lookup(&s.host)' 'recheck gate and generation before SOCKS CONNECT lookup'
 Assert-NotContains $supervisor 'Command::new(&self.cfg.health_dns_query_bin)' 'DNS health must not invoke an external probe'
 foreach ($needle in @('ATRUST_HELPER_REQUIRE_TOKEN', 'ATRUST_DNS_FACADE_DOMAINS', 'ATRUST_DNS_FACADE_MAX_WORKERS',
   'ATRUST_DNS_FACADE_SELF_REDIRECT', 'query_dns_udp', 'ATRUST_SOCKS_GATE_SELF_MANAGE', 'SOCKS_GATE_OPEN',
@@ -651,9 +727,16 @@ foreach ($needle in @('ATRUST_LITE_PVE_HOST', 'ATRUST_LITE_PVE_CTID', 'pve-oci',
   'rss_kib=%s mem_current_kib=%s pids_current=%s', 'atrust_helper_request()')) {
   Assert-Contains $opsCommon $needle "PVE prelude invariant missing: $needle"
 }
+foreach ($needle in @('scripts/supervisor', 'build-atrust-lite-supervisor.sh')) {
+  Assert-Contains $buildImagePs $needle "PowerShell image build must stage modular supervisor files: $needle"
+}
+Assert-Contains $deploy '$remoteScriptsDir/supervisor' 'deploy must upload modular supervisor files'
+Assert-Contains $buildImageSh 'scripts/supervisor' 'local image build must check modular supervisor directory'
 foreach ($doc in @($readme, $design)) {
   Assert-Contains $doc 'build-oci-tar.sh' 'document OCI packaging'
   Assert-Contains $doc 'ATRUST_DNS_FACADE_DOMAINS' 'document opt-in embedded DNS'
+  Assert-Contains $doc '--experimental-prune-plugins' 'document experimental plugin pruning'
+  Assert-Contains $doc '/metrics' 'document Prometheus metrics endpoint'
 }
 
 Write-Host "aTrust lite runtime invariants passed"

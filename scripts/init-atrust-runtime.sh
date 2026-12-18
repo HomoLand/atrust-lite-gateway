@@ -91,6 +91,421 @@ EOF
   done
 }
 
+prune_unused_sangfor_files() {
+  local root="$1"
+  local bin_dir="${root}/usr/share/sangfor/aTrust/resources/bin"
+  [[ -d "${bin_dir}" ]] || return 0
+  local entry
+  for entry in \
+    aTrustClientTools \
+    aTrustDiagnosisTool \
+    aTrustTray2 \
+    ConfigUpgrade \
+    PkcsLogin \
+    LogCollectionTool \
+    plugin-daemon; do
+    rm -rf -- "${bin_dir}/${entry}"
+  done
+  find "${bin_dir}" -maxdepth 1 \( -type f -o -type l \) -name 'libtcmalloc.so*' -exec rm -f -- {} +
+}
+
+prune_gconv_modules() {
+  local root="$1"
+  local dir entry base
+  for dir in \
+    "${root}/usr/lib/x86_64-linux-gnu/gconv" \
+    "${root}/lib/x86_64-linux-gnu/gconv"; do
+    [[ -d "${dir}" && ! -L "${dir}" ]] || continue
+    for entry in "${dir}"/*; do
+      [[ -e "${entry}" || -L "${entry}" ]] || continue
+      base="${entry##*/}"
+      case "${base}" in
+        gconv-modules*|UTF-16.so|UTF-32.so|ISO8859-1.so|GBK.so|GB18030.so|CP1252.so|UNICODE.so|BIG5.so)
+          ;;
+        *)
+          rm -rf -- "${entry}"
+          ;;
+      esac
+    done
+  done
+}
+
+dedupe_merged_usr_libs() {
+  local root="$1"
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 - "${root}" <<'PY'
+import hashlib
+import os
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+lib_dir = root / "lib" / "x86_64-linux-gnu"
+usr_dir = root / "usr" / "lib" / "x86_64-linux-gnu"
+if not lib_dir.is_dir() or lib_dir.is_symlink() or not usr_dir.is_dir() or usr_dir.is_symlink():
+    raise SystemExit(0)
+
+def sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+count = 0
+saved_bytes = 0
+for lib_file in sorted(lib_dir.rglob("*")):
+    if lib_file.is_symlink() or not lib_file.is_file():
+        continue
+    rel = lib_file.relative_to(lib_dir)
+    usr_file = usr_dir / rel
+    if usr_file.is_symlink() or not usr_file.is_file():
+        continue
+    lib_size = lib_file.stat().st_size
+    if lib_size != usr_file.stat().st_size:
+        continue
+    if sha256_file(lib_file) != sha256_file(usr_file):
+        continue
+    rel_target = os.path.relpath(usr_file, lib_file.parent)
+    lib_file.unlink()
+    lib_file.symlink_to(rel_target)
+    count += 1
+    saved_bytes += lib_size
+
+if count:
+    print(f"deduped {count} merged-/usr library file(s) ({saved_bytes / (1024 * 1024):.2f} MiB raw)", file=sys.stderr)
+PY
+}
+
+prune_experimental_plugins() {
+  local root="$1"
+  local csv="$2"
+  local bin_dir="${root}/usr/share/sangfor/aTrust/resources/bin"
+  local plugin_dir="${bin_dir}/plugins/aTrustCore"
+  [[ -n "${csv}" ]] || return 0
+  local IFS=','
+  local -a names=()
+  read -r -a names <<<"${csv}"
+  local name target removed=0
+  for name in "${names[@]}"; do
+    [[ "${name}" =~ ^[A-Za-z0-9._+-]+\.so$ ]] || {
+      echo "prune_experimental_plugins: invalid plugin filename: ${name}" >&2
+      return 1
+    }
+    case "${name}" in
+      libaTrustCore.so|libaTrustAuth.so|libaTrustApplication.so|libaTrustStorage.so)
+        echo "prune_experimental_plugins: refusing to remove core plugin: ${name}" >&2
+        return 1
+        ;;
+    esac
+    target=""
+    if [[ -f "${plugin_dir}/${name}" || -L "${plugin_dir}/${name}" ]]; then
+      target="${plugin_dir}/${name}"
+    elif [[ "${name}" == "libApprovalSDK.so" && ( -f "${bin_dir}/${name}" || -L "${bin_dir}/${name}" ) ]]; then
+      target="${bin_dir}/${name}"
+    fi
+    if [[ -n "${target}" ]]; then
+      rm -f -- "${target}"
+      echo "experimental-prune-plugins: removed ${target#${root}}" >&2
+      removed=$((removed + 1))
+    else
+      echo "experimental-prune-plugins: plugin not present, skipped: ${name}" >&2
+    fi
+  done
+  echo "experimental-prune-plugins: removed ${removed} plugin(s)" >&2
+}
+
+prune_unreferenced_system_libs() {
+  local root="$1"
+  local supervisor_rel="$2"
+  command -v python3 >/dev/null 2>&1 || return 0
+  command -v readelf >/dev/null 2>&1 || return 0
+  python3 - "${root}" "${supervisor_rel}" <<'PY'
+import collections
+import fnmatch
+import os
+import pathlib
+import re
+import subprocess
+import sys
+
+root = pathlib.Path(sys.argv[1]).resolve()
+supervisor_rel = sys.argv[2].lstrip("/")
+
+ALLOWLIST = (
+    "libssl*",
+    "libcrypto*",
+    "libnss_*",
+    "libresolv*",
+    "libgcc_s*",
+    "libz*",
+    "libxt_*",
+    "libip*t_*",
+    "libebt_*",
+    "libnftnl*",
+    "libmnl*",
+    "libxtables*",
+    "libpthread*",
+    "libdl*",
+    "librt*",
+    "libm*",
+    "libc*",
+    "ld-linux*",
+    "libutil*",
+    "libaTrust*",
+    "libQt5*",
+)
+
+PRUNABLE_DIRS = (
+    root / "usr" / "lib" / "x86_64-linux-gnu",
+    root / "lib" / "x86_64-linux-gnu",
+    root / "usr" / "lib",
+    root / "lib",
+)
+
+LOOKUP_DIRS = (
+    root / "usr" / "share" / "sangfor" / "aTrust",
+    root / "usr" / "share" / "sangfor" / "aTrust" / "resources" / "bin",
+    root / "usr" / "share" / "sangfor" / "aTrust" / "resources" / "lib",
+)
+
+NEEDED_RE = re.compile(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]")
+SONAME_RE = re.compile(r"\(SONAME\)\s+Library soname:\s+\[([^\]]+)\]")
+
+def is_elf(path: pathlib.Path) -> bool:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        with path.open("rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+def is_so_name(name: str) -> bool:
+    return name.endswith(".so") or ".so." in name
+
+def is_allowlisted(name: str) -> bool:
+    return any(fnmatch.fnmatchcase(name, pat) for pat in ALLOWLIST)
+
+def resolve_link_in_root(path: pathlib.Path) -> pathlib.Path | None:
+    seen = set()
+    cur = path
+    while cur.is_symlink():
+        if cur in seen:
+            return None
+        seen.add(cur)
+        try:
+            target = os.readlink(cur)
+        except OSError:
+            return None
+        if target.startswith("/"):
+            nxt = root / target.lstrip("/")
+        else:
+            nxt = cur.parent / target
+        nxt = pathlib.Path(os.path.normpath(str(nxt)))
+        try:
+            nxt.relative_to(root)
+        except ValueError:
+            return None
+        cur = nxt
+    return cur if cur.is_file() else None
+
+def read_dynamic_batch(paths: list[pathlib.Path]) -> dict[pathlib.Path, tuple[list[str], str | None]]:
+    result: dict[pathlib.Path, tuple[list[str], str | None]] = {}
+    elf_paths = [p for p in paths if is_elf(p)]
+    chunk_size = 128
+    for i in range(0, len(elf_paths), chunk_size):
+        chunk = elf_paths[i : i + chunk_size]
+        proc = subprocess.run(
+            ["readelf", "-dW", *[str(p) for p in chunk]],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+        cur = chunk[0] if len(chunk) == 1 else None
+        for line in proc.stdout.splitlines():
+            if line.startswith("File: "):
+                cur = pathlib.Path(line[6:].strip())
+                result.setdefault(cur, ([], None))
+                continue
+            if cur is None:
+                continue
+            entry = result.setdefault(cur, ([], None))
+            m = NEEDED_RE.search(line)
+            if m:
+                entry[0].append(m.group(1))
+                continue
+            m = SONAME_RE.search(line)
+            if m:
+                result[cur] = (entry[0], m.group(1))
+    return result
+
+# Collect candidate prunable files (direct .so* entries in PRUNABLE_DIRS only).
+candidates: dict[pathlib.Path, pathlib.Path | None] = {}
+by_name: dict[str, list[pathlib.Path]] = collections.defaultdict(list)
+real_targets_to_scan: set[pathlib.Path] = set()
+
+for d in PRUNABLE_DIRS:
+    if not d.is_dir() or d.is_symlink():
+        continue
+    for entry in d.iterdir():
+        if entry.is_dir() and not entry.is_symlink():
+            continue
+        if not is_so_name(entry.name):
+            continue
+        target = resolve_link_in_root(entry) if entry.is_symlink() else (entry if entry.is_file() else None)
+        candidates[entry] = target
+        by_name[entry.name].append(entry)
+        if target is not None:
+            real_targets_to_scan.add(target)
+
+# Index read-only Sangfor directories for DT_NEEDED lookup.
+for d in LOOKUP_DIRS:
+    if not d.is_dir() or d.is_symlink():
+        continue
+    for entry in d.iterdir():
+        if entry.is_dir() and not entry.is_symlink():
+            continue
+        if not is_so_name(entry.name):
+            continue
+        target = resolve_link_in_root(entry) if entry.is_symlink() else (entry if entry.is_file() else None)
+        by_name[entry.name].append(entry)
+        if target is not None:
+            real_targets_to_scan.add(target)
+
+# Collect seed ELF files.
+seeds: set[pathlib.Path] = set()
+sup_path = root / supervisor_rel
+if is_elf(sup_path):
+    seeds.add(sup_path)
+
+for rel in (
+    "usr/share/sangfor/aTrust/resources/bin",
+    "usr/share/sangfor/aTrust/resources/lib",
+):
+    base = root / rel
+    if base.is_dir():
+        for p in base.rglob("*"):
+            if is_elf(p):
+                seeds.add(p)
+
+for rel in ("bin", "sbin", "usr/bin", "usr/sbin"):
+    base = root / rel
+    if base.is_dir() and not base.is_symlink():
+        for p in base.iterdir():
+            target = resolve_link_in_root(p) if p.is_symlink() else p
+            if target is not None and is_elf(target):
+                seeds.add(target)
+
+for rel in (
+    "usr/lib/x86_64-linux-gnu/xtables",
+    "usr/lib/xtables",
+    "lib/x86_64-linux-gnu/xtables",
+    "lib/xtables",
+):
+    base = root / rel
+    if base.is_dir() and not base.is_symlink():
+        for p in base.iterdir():
+            if is_so_name(p.name):
+                target = resolve_link_in_root(p) if p.is_symlink() else p
+                if target is not None and is_elf(target):
+                    seeds.add(target)
+
+all_scan = sorted(real_targets_to_scan | seeds)
+dyn_info = read_dynamic_batch(all_scan)
+
+# Add SONAME aliases for candidate & lookup entries.
+for entry in list(candidates.keys()):
+    target = candidates[entry]
+    if target is not None and target in dyn_info:
+        soname = dyn_info[target][1]
+        if soname and entry not in by_name[soname]:
+            by_name[soname].append(entry)
+
+for d in LOOKUP_DIRS:
+    if not d.is_dir() or d.is_symlink():
+        continue
+    for entry in d.iterdir():
+        if entry.is_dir() and not entry.is_symlink():
+            continue
+        if not is_so_name(entry.name):
+            continue
+        target = resolve_link_in_root(entry) if entry.is_symlink() else (entry if entry.is_file() else None)
+        if target is not None and target in dyn_info:
+            soname = dyn_info[target][1]
+            if soname and entry not in by_name[soname]:
+                by_name[soname].append(entry)
+
+kept_entries: set[pathlib.Path] = set()
+visited_elfs: set[pathlib.Path] = set()
+queue: collections.deque[pathlib.Path] = collections.deque()
+
+def keep_entry(entry: pathlib.Path) -> None:
+    if entry in kept_entries:
+        return
+    kept_entries.add(entry)
+    cur = entry
+    seen_links = set()
+    while cur.is_symlink() and cur not in seen_links:
+        seen_links.add(cur)
+        try:
+            tgt = os.readlink(cur)
+        except OSError:
+            break
+        nxt = (root / tgt.lstrip("/")) if tgt.startswith("/") else (cur.parent / tgt)
+        nxt = pathlib.Path(os.path.normpath(str(nxt)))
+        try:
+            nxt.relative_to(root)
+        except ValueError:
+            break
+        kept_entries.add(nxt)
+        cur = nxt
+    if cur not in visited_elfs and is_elf(cur):
+        visited_elfs.add(cur)
+        queue.append(cur)
+
+for seed in seeds:
+    if seed not in visited_elfs:
+        visited_elfs.add(seed)
+        queue.append(seed)
+
+for entry in candidates:
+    if is_allowlisted(entry.name):
+        keep_entry(entry)
+
+while queue:
+    elf = queue.popleft()
+    info = dyn_info.get(elf)
+    if not info:
+        continue
+    for dep in info[0]:
+        for match in by_name.get(dep, ()):
+            keep_entry(match)
+
+removed_files = []
+saved_bytes = 0
+for entry in sorted(candidates.keys()):
+    if entry in kept_entries:
+        continue
+    try:
+        size = 0 if entry.is_symlink() else entry.stat().st_size
+        entry.unlink()
+        removed_files.append((size, entry.name))
+        saved_bytes += size
+    except OSError:
+        continue
+
+if removed_files:
+    top = ", ".join(name for _, name in sorted(removed_files, reverse=True)[:12])
+    print(
+        f"pruned {len(removed_files)} unreferenced system lib entry/entries "
+        f"({saved_bytes / (1024 * 1024):.2f} MiB raw); top: {top}",
+        file=sys.stderr,
+    )
+PY
+}
+
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
   return 0
 fi
@@ -551,6 +966,9 @@ rm -rf \
   "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/swiftshader" \
   "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/app" \
   "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/shell"
+prune_unused_sangfor_files "${OUTPUT_ROOT}"
+prune_gconv_modules "${OUTPUT_ROOT}"
+dedupe_merged_usr_libs "${OUTPUT_ROOT}"
 
 require_runtime_executable "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/aTrustAgent"
 require_runtime_executable "${OUTPUT_ROOT}/usr/share/sangfor/aTrust/resources/bin/aTrustXtunnel-64"

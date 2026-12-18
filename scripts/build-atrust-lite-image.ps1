@@ -81,11 +81,23 @@ $files = @(
   "Dockerfile.slim",
   "init-atrust-runtime.sh",
   "build-runtime-image.sh",
+  "build-atrust-lite-supervisor.sh",
   "atrust-lite-supervisor.rs"
 ) | ForEach-Object { Join-Path $scriptDir $_ }
 & scp @sshOptions @files "${remote}:${remoteBase}/scripts/"
 if ($LASTEXITCODE -ne 0) {
   throw "failed to copy build scripts to $remote"
+}
+
+$supervisorDir = Join-Path $scriptDir "supervisor"
+if ([string]::IsNullOrWhiteSpace($SupervisorBin) -and -not (Test-Path -LiteralPath $supervisorDir -PathType Container)) {
+  throw "missing supervisor module directory: $supervisorDir"
+}
+if (Test-Path -LiteralPath $supervisorDir -PathType Container) {
+  & scp @sshOptions -r $supervisorDir "${remote}:${remoteBase}/scripts/supervisor"
+  if ($LASTEXITCODE -ne 0) {
+    throw "failed to copy supervisor modules to $remote"
+  }
 }
 
 $remoteDeb = ""
@@ -135,7 +147,7 @@ set -euo pipefail
 cleanup_dir=$(ConvertTo-ShellLiteral $remoteBase)
 trap 'rm -rf "`$cleanup_dir"' EXIT
 cd "`$cleanup_dir"
-chmod +x scripts/init-atrust-runtime.sh scripts/build-runtime-image.sh
+chmod +x scripts/init-atrust-runtime.sh scripts/build-runtime-image.sh scripts/build-atrust-lite-supervisor.sh
 
 if docker info >/dev/null 2>&1; then
   bash scripts/build-runtime-image.sh $argString

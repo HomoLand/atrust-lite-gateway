@@ -1,6 +1,6 @@
 # aTrust Lite Gateway Design
 
-Last updated: 2026-06-24
+Last updated: 2026-12-19
 
 This document describes an SDK-only Sangfor aTrust SOCKS runtime. The public
 repository contains open source supervisor code, runtime glue, local
@@ -70,10 +70,35 @@ image recipe installs those distro libraries in the final Debian base.
 
 ## Runtime Model
 
-The supervisor is the only managed long-running process in idle state. It owns
-the helper API, SDK interaction, Core/Xtunnel lifecycle, SMS TTL, optional
-connected-signal hook, embedded SOCKS5 listener, SOCKS gate state, a small
-stale-session watchdog, and optional in-tunnel keepalive traffic.
+The supervisor is the only managed long-running process in idle state. It is
+organized as a zero-crate modular Rust codebase (`scripts/atrust-lite-supervisor.rs`
+plus `scripts/supervisor/{config,control,dns,metrics,reactor,sdk,sys_linux,tls}.rs`
+and embedded `<5 KB` `control_ui.html`), compiled directly via `rustc` with
+`-C lto=thin -C codegen-units=1 -C panic=abort`. It owns the non-blocking
+helper API, embedded Web MFA console, Prometheus `/metrics`, optional edge alert
+webhooks, SDK interaction, Core/Xtunnel lifecycle, SMS TTL, optional
+connected-signal hook, a single-threaded level-triggered `epoll` data-plane
+reactor (embedded SOCKS5 + DNS facade + direct tunnel DNS client with
+single-flight coalescing and bounded short-TTL micro-cache), a shared read-only
+OpenSSL context (`SharedTlsContext`), SOCKS gate state, a stale-session
+watchdog, and optional in-tunnel keepalive traffic.
+
+Key data-plane invariants:
+
+- `TUNNEL_GENERATION` fences in-flight SOCKS sessions and DNS/DoT completions
+  across tunnel restarts and disconnects.
+- TCP half-close is propagated symmetrically via `Shutdown::Write`.
+- SOCKS5 resolves domains directly against the tunnel DNS upstream (with
+  `/etc/hosts` lookup and allowlisted DoT fallback), avoiding self-redirect
+  OUTPUT DNAT loops.
+- Control-plane `GET /status` returns a cached snapshot without blocking on SDK
+  calls; `GET /status?refresh=1` triggers a live probe. Concurrent mutating
+  requests return HTTP `409 Conflict`, and `/submit-sms` rate-limits bursts with
+  HTTP `429 Too Many Requests`.
+- Credentials hot-reload per request; `GET /metrics` requires auth and exposes
+  runtime gauges and DNS/keepalive latency histograms.
+- `GET /` and `GET /ui` serve `control_ui.html` (`<= 5120` bytes, no
+  `localStorage`, no hardcoded URLs/IPs) when `ATRUST_HELPER_WEB_UI=1`.
 
 | State | Expected processes | SOCKS host gate | Notes |
 |---|---|---|---|
@@ -133,33 +158,47 @@ state.
 
 ## PVE 9.1 OCI Mode
 
-`scripts/build-oci-tar.sh` builds a single-layer OCI Image Layout archive for
-native unprivileged LXC import. Both a licensed local package and a trusted
-`--from-root` use a fresh staging root, xtables plugins, a freshly installed
-supervisor and staged ELF checks. The builder removes runtime homes, sessions,
-logs and temporary state and resets local host/resolver files before packing.
-Use only a dedicated runtime root, not a general-purpose machine filesystem.
+`scripts/build-oci-tar.sh` builds a single-layer OCI Image Layout archive
+compressed with `gzip -n -9` for native unprivileged LXC import. Both a
+licensed local package and a trusted `--from-root` use a fresh staging root,
+xtables plugins (including `libxt_mark.so` and `libxt_multiport.so`), a freshly
+installed supervisor and staged ELF checks. Zero-risk slimming removes
+known-unmapped Sangfor GUI/diagnostic binaries, trims `gconv` modules, prunes
+unreferenced system libraries outside the `DT_NEEDED`/`dlopen` allowlist, and
+deduplicates merged-`/usr` `/lib` copies into relative symlinks. Optional
+non-core vendor plugins may be removed explicitly via
+`--experimental-prune-plugins <comma-separated-so-names>` (core plugins are
+refused). The builder removes runtime homes, sessions, logs and temporary state
+and resets local host/resolver files before packing. Use only a dedicated
+runtime root, not a general-purpose machine filesystem.
 
 The Rust supervisor is PID 1. `ATRUST_AUTO_DETECT_IPTABLES=1` selects the
 backend before network initialization. `ATRUST_HELPER_REQUIRE_TOKEN=1` rejects
 requests without a configured token; `ATRUST_SOCKS_GATE_SELF_MANAGE=1` owns
-the non-loopback INPUT reject rule inside the container. Memory and firewall
-start closed regardless of the persisted gate file. Loopback probes can run
-before opening. External SOCKS clients are checked at accept and again before
-CONNECT. `/status` exposes `socksGate` and `dnsFacade` alongside SDK health.
-SIGTERM stops listeners and gives vendor children up to three seconds to exit.
+the non-loopback INPUT reject rule inside the container. The image defaults
+`ATRUST_DNS_FACADE_SELF_REDIRECT=0`, `ATRUST_SOCKS_IO_TIMEOUT_SECONDS=660`,
+`ATRUST_AGENT_MALLOC_ARENA_MAX=2`, and `ATRUST_LOG_TRIM_ENABLED=1`. Memory and
+firewall start closed regardless of the persisted gate file. Loopback probes
+can run before opening. External SOCKS clients are checked at accept and again
+before CONNECT lookup and reply. `/status` exposes `socksGate`, `dnsFacade`,
+`cgroupMemoryBytes`, `cgroupMemoryPeakBytes`, and `recoveryAttempts` alongside
+SDK health. SIGTERM stops listeners and gives vendor children up to three
+seconds to exit.
 
 Only server, token, username, password and domain reload per request. Optional
 `ATRUST_XTUNNEL_GOMEMLIMIT` and `ATRUST_XTUNNEL_GOGC` apply to the tunnel child.
 With `ATRUST_DNS_FACADE_PORT` and `ATRUST_DNS_FACADE_DOMAINS` configured, the
-stateless UDP/TCP facade uses `ATRUST_DNS_FACADE_BIND` and checks
-`ATRUST_DNS_FACADE_ALLOWED_CLIENTS` before parsing requests. Other variables
-under `ATRUST_DNS_FACADE_` are `UPSTREAM_HOST`, `UPSTREAM_PORT`, `TTL`,
+UDP/TCP facade runs inside the `epoll` reactor using `ATRUST_DNS_FACADE_BIND`
+and checks `ATRUST_DNS_FACADE_ALLOWED_CLIENTS` before parsing requests.
+Concurrent identical lookups coalesce via single-flight and cache positive
+`A`/`NXDOMAIN` answers for a bounded short TTL (capped at 1024 entries). Other
+variables under `ATRUST_DNS_FACADE_` are `UPSTREAM_HOST`, `UPSTREAM_PORT`, `TTL`,
 `TIMEOUT_MS`, `MAX_WORKERS`, `ALLOW_FAKE_IP` and `SELF_REDIRECT`. No tunnel or
 non-A means NOERROR without addresses. Upstream NXDOMAIN is preserved;
 truncation, malformed replies and I/O errors produce SERVFAIL. The optional
-OUTPUT redirect is installed only after both binds and never points the
-upstream port-53 query back to the facade. Health checks use native UDP DNS.
+OUTPUT redirect is gated by `ATRUST_DNS_FACADE_SELF_REDIRECT` (default `0`),
+installed only after the reactor binds, and never points the upstream port-53
+query back to the facade. Health checks use native UDP DNS.
 
 Operator mode `pve-oci` uses `-PveHost` and `-Ctid` together. Container commands
 must succeed via `pct exec`; there is no host-shell fallback. RSS measures the
@@ -188,7 +227,12 @@ Runtime values:
 - `ATRUST_SOCKS_HANDSHAKE_TIMEOUT_SECONDS`: timeout for an incomplete SOCKS
   handshake; defaults to `10` so half-open clients release capacity quickly.
 - `ATRUST_SOCKS_IO_TIMEOUT_SECONDS`: idle timeout for an established relay;
-  defaults to `120`.
+  defaults to `660`.
+- `ATRUST_HELPER_WEB_UI`: enables the embedded `<5 KB` Web MFA console at `/`
+  and `/ui`; defaults to enabled.
+- `ATRUST_ALERT_WEBHOOK_URL`, `ATRUST_ALERT_WEBHOOK_TOKEN`,
+  `ATRUST_ALERT_COOLDOWN_SECONDS`: optional edge alert webhook notifications on
+  state transitions (cooldown defaults to `900` seconds).
 - `ATRUST_SOCKS_FALLBACK_DNS`: optional DNS-over-TLS endpoint used only when
   normal name resolution returns no address for an allowlisted domain.
 - `ATRUST_SOCKS_FALLBACK_TLS_NAME`: certificate name and SNI for the fallback

@@ -9,6 +9,7 @@ fail() { echo "build-oci-tar: $*" >&2; exit 1; }
 usage() {
   cat <<'USAGE'
 Usage: bash scripts/build-oci-tar.sh [--output <tar>] [--supervisor-bin <path>]
+       [--experimental-prune-plugins <comma-separated-so-names>]
        (--atrust-deb <deb> | --atrust-url <https-url>) --accept-upstream-license [--sha256 <hex>]
        OR --from-root <trusted initialized runtime directory>
 Requires an x86-64 Linux build host with chroot privileges. For local use only.
@@ -18,15 +19,17 @@ USAGE
 output="${SCRIPT_DIR}/../dist/atrust-lite-oci.tar"
 from_root=''
 supervisor_bin=''
+experimental_prune_plugins=''
 init_args=()
 while (($#)); do
   case "$1" in
-    --output|--from-root|--supervisor-bin|--atrust-deb|--atrust-url|--sha256)
+    --output|--from-root|--supervisor-bin|--experimental-prune-plugins|--atrust-deb|--atrust-url|--sha256)
       [[ -n "${2:-}" ]] || fail "missing value for $1"
       case "$1" in
         --output) output="$2" ;;
         --from-root) from_root="$(realpath -e -- "$2")" ;;
         --supervisor-bin) supervisor_bin="$2" ;;
+        --experimental-prune-plugins) experimental_prune_plugins="$2" ;;
         *) init_args+=("$1" "$2") ;;
       esac
       shift 2 ;;
@@ -64,7 +67,9 @@ if [[ -n "$from_root" ]]; then
   for dir in etc usr usr/lib usr/lib/x86_64-linux-gnu opt opt/atrust-lite home home/sangfor usr/share usr/share/sangfor var lib lib64 bin; do
     [[ ! -L "$root/$dir" ]] || fail "unexpected symlink in runtime root: $dir"
   done
-  copy_xtables_plugins "$root"
+  if [[ ! -f "$root/usr/lib/x86_64-linux-gnu/xtables/libxt_mark.so" && ! -f "$root/usr/lib/xtables/libxt_mark.so" ]]; then
+    copy_xtables_plugins "$root"
+  fi
   install_iptables_hooks "$root"
   # Older roots copied the final targets but not merged-/usr or alternatives links.
   if [[ -L "$root$loader" && -f "$root/usr/lib/x86_64-linux-gnu/${loader##*/}" ]]; then
@@ -91,6 +96,18 @@ else
 fi
 copy_non_glibc_deps "$root" "${root}${supervisor}"
 
+# Zero-risk image slimming: remove known-unmapped Sangfor GUI/diagnostic tools,
+# trim gconv to common encodings, optionally prune explicitly requested non-core
+# plugins, remove unreferenced system libs outside the DT_NEEDED/dlopen allowlist,
+# and deduplicate merged-/usr /lib copies into relative symlinks.
+prune_unused_sangfor_files "$root"
+prune_gconv_modules "$root"
+if [[ -n "$experimental_prune_plugins" ]]; then
+  prune_experimental_plugins "$root" "$experimental_prune_plugins"
+fi
+prune_unreferenced_system_libs "$root" "$supervisor"
+dedupe_merged_usr_libs "$root"
+
 # Recreate whole directories (including dotfiles); never follow resolver symlinks.
 rm -rf "$root/root" "$root/home/sangfor/.aTrust" "$root/usr/share/sangfor/.aTrust" \
   "$root/tmp" "$root/run" "$root/var/log" "$root/etc/hosts" "$root/etc/resolv.conf" "$root/etc/hostname"
@@ -116,6 +133,10 @@ for elf in "${bin}/libaTrustSDK.so" "${bin}/plugins/aTrustCore/libaTrustCore.so"
   "${bin}/aTrustAgent" "${bin}/aTrustXtunnel-64" "$supervisor"; do
   check_elf "$elf"
 done
+for plugin in "${root}${bin}/plugins/aTrustCore/"*.so; do
+  [[ -f "$plugin" ]] || continue
+  check_elf "${plugin#${root}}"
+done
 leaked_state="$(find "$root" \( -type f \( -name 'helper.env' -o -name 'helper.env.*' -o -name 'connected.request' -o -name 'socks-gate.state' -o -name 'Cookies.txt' \) -o -type d -name '.atrust-lite' \) -print)"
 [[ -z "$leaked_state" ]] || fail "refusing to package runtime state/credentials found in staged root: ${leaked_state}"
 
@@ -125,18 +146,21 @@ chroot "$root" /bin/sh -ec '
   test -x /usr/sbin/xtables-nft-multi || test -x /usr/sbin/xtables-legacy-multi || exit 1
   /bin/sh -n /usr/local/bin/detect-iptables.sh /usr/sbin/xtables-echook-multi || exit 1
   test -f /usr/lib/x86_64-linux-gnu/xtables/libxt_mark.so || test -f /usr/lib/xtables/libxt_mark.so
-' sh "$bin" "$supervisor" || fail 'missing runtime executable, xtables backend, or libxt_mark.so'
+  test -f /usr/lib/x86_64-linux-gnu/xtables/libxt_multiport.so || test -f /usr/lib/xtables/libxt_multiport.so
+' sh "$bin" "$supervisor" || fail 'missing runtime executable, xtables backend, libxt_mark.so, or libxt_multiport.so'
 for backend in /usr/sbin/xtables-nft-multi /usr/sbin/xtables-legacy-multi; do
   if [[ -x "$root$backend" ]]; then check_elf "$backend"; fi
 done
 for dir in /usr/lib/x86_64-linux-gnu/xtables /usr/lib/xtables; do
-  if [[ -f "$root$dir/libxt_mark.so" ]]; then check_elf "$dir/libxt_mark.so"; fi
+  for plugin in libxt_mark.so libxt_multiport.so; do
+    if [[ -f "$root$dir/$plugin" ]]; then check_elf "$dir/$plugin"; fi
+  done
 done
 
 mkdir -p "$blobs" "$(dirname "$output")"
 tar --numeric-owner -C "$root" -cf "$work/layer.tar" .
 diff_id="$(sha256sum "$work/layer.tar" | awk '{print $1}')"
-gzip -n -1 "$work/layer.tar"
+gzip -n -9 "$work/layer.tar"
 layer="$(sha256sum "$work/layer.tar.gz" | awk '{print $1}')"
 mv "$work/layer.tar.gz" "$blobs/$layer"
 python3 - "$layout" "$layer" "$diff_id" "$vpn" "$supervisor" <<'PY'
@@ -168,6 +192,8 @@ config = blob('config.v1+json', {
                 f'VPN_ROOT={vpn}', f'VPN_RESOURCES={resources}', f'VPN_BIN={bin_dir}', f'VPN_CONF={resources}/conf',
                 'ATRUST_STATE_DIR=/root/.atrust-lite', 'ATRUST_AUTO_DETECT_IPTABLES=1',
                 'ATRUST_SOCKS_GATE_SELF_MANAGE=1', 'ATRUST_HELPER_REQUIRE_TOKEN=1',
+                'ATRUST_DNS_FACADE_SELF_REDIRECT=0', 'ATRUST_SOCKS_IO_TIMEOUT_SECONDS=660',
+                'ATRUST_AGENT_MALLOC_ARENA_MAX=2', 'ATRUST_LOG_TRIM_ENABLED=1',
                 'ECHACK_NOWARN=1'],
         'Volumes': {'/root': {}, '/usr/share/sangfor/.aTrust': {}}
     }
