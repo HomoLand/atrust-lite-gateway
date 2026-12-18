@@ -9,7 +9,9 @@ fail() { echo "build-oci-tar: $*" >&2; exit 1; }
 usage() {
   cat <<'USAGE'
 Usage: bash scripts/build-oci-tar.sh [--output <tar>] [--supervisor-bin <path>]
+       [--compression <gzip|zstd>]
        [--experimental-prune-plugins <comma-separated-so-names>]
+       [--experimental-headless-shims <dir>]
        (--atrust-deb <deb> | --atrust-url <https-url>) --accept-upstream-license [--sha256 <hex>]
        OR --from-root <trusted initialized runtime directory>
 Requires an x86-64 Linux build host with chroot privileges. For local use only.
@@ -19,17 +21,21 @@ USAGE
 output="${SCRIPT_DIR}/../dist/atrust-lite-oci.tar"
 from_root=''
 supervisor_bin=''
+compression='gzip'
 experimental_prune_plugins=''
+experimental_headless_shims=''
 init_args=()
 while (($#)); do
   case "$1" in
-    --output|--from-root|--supervisor-bin|--experimental-prune-plugins|--atrust-deb|--atrust-url|--sha256)
+    --output|--from-root|--supervisor-bin|--compression|--experimental-prune-plugins|--experimental-headless-shims|--atrust-deb|--atrust-url|--sha256)
       [[ -n "${2:-}" ]] || fail "missing value for $1"
       case "$1" in
         --output) output="$2" ;;
         --from-root) from_root="$(realpath -e -- "$2")" ;;
         --supervisor-bin) supervisor_bin="$2" ;;
+        --compression) compression="$2" ;;
         --experimental-prune-plugins) experimental_prune_plugins="$2" ;;
+        --experimental-headless-shims) experimental_headless_shims="$(realpath -e -- "$2")" ;;
         *) init_args+=("$1" "$2") ;;
       esac
       shift 2 ;;
@@ -38,9 +44,13 @@ while (($#)); do
     *) fail "unknown argument: $1" ;;
   esac
 done
+case "$compression" in
+  gzip|zstd) ;;
+  *) fail "unsupported --compression value: $compression (expected gzip or zstd)" ;;
+esac
 [[ "$(uname -m)" == x86_64 && "$(uname -s)" == Linux ]] || fail 'requires Linux amd64'
 [[ $EUID == 0 ]] || fail 'run as root for staged chroot validation'
-for cmd in chroot python3 readelf tar sha256sum ldd gzip; do
+for cmd in chroot python3 readelf tar sha256sum ldd "$compression"; do
   command -v "$cmd" >/dev/null || fail "missing required command: $cmd"
 done
 unset LD_PRELOAD LD_LIBRARY_PATH
@@ -96,14 +106,73 @@ else
 fi
 copy_non_glibc_deps "$root" "${root}${supervisor}"
 
+apply_headless_shims() {
+  local shims_dir="$1"
+  local usr_lib="${root}/usr/lib/x86_64-linux-gnu"
+  local lib_dir="${root}/lib/x86_64-linux-gnu"
+  local bin_dir="${root}${bin}"
+  local shim_src dst target_base
+
+  shim_src="${shims_dir}/libQtSolutions_SingleApplication-head.so"
+  if [[ -f "$shim_src" && -d "$bin_dir" ]]; then
+    rm -f -- "${bin_dir}/libQtSolutions_SingleApplication-head.so"
+    install -m 0755 "$shim_src" "${bin_dir}/libQtSolutions_SingleApplication-head.so"
+    for gui_tool in SdpProgress linuxHelper visitHistory; do
+      rm -rf -- "${bin_dir}/${gui_tool}"
+    done
+    echo "experimental-headless-shims: installed SingleApplication shim and removed GUI helpers" >&2
+  fi
+
+  shim_src="${shims_dir}/libicudata.so.72.1"
+  if [[ -f "$shim_src" && ( -f "${usr_lib}/libicudata.so.72.1" || -L "${usr_lib}/libicudata.so.72.1" || -f "${lib_dir}/libicudata.so.72.1" ) ]]; then
+    install -d -m 0755 "$usr_lib"
+    rm -f -- "${usr_lib}/libicudata.so.72.1" "${lib_dir}/libicudata.so.72.1"
+    install -m 0644 "$shim_src" "${usr_lib}/libicudata.so.72.1"
+    echo "experimental-headless-shims: installed libicudata.so.72.1 shim" >&2
+  fi
+
+  local soname
+  for soname in libX11.so.6 libXtst.so.6; do
+    shim_src="${shims_dir}/${soname}"
+    [[ -f "$shim_src" ]] || continue
+    dst="${usr_lib}/${soname}"
+    if [[ ! -e "$dst" && ! -L "$dst" && ! -e "${lib_dir}/${soname}" && ! -L "${lib_dir}/${soname}" ]]; then
+      continue
+    fi
+    install -d -m 0755 "$usr_lib"
+    target_base=''
+    if [[ -L "$dst" ]]; then
+      target_base="$(basename -- "$(readlink "$dst")")"
+      case "$target_base" in
+        "${soname}."*) ;;
+        *) target_base='' ;;
+      esac
+    fi
+    rm -f -- "${usr_lib}/${soname}."* "${lib_dir}/${soname}" "${lib_dir}/${soname}."*
+    if [[ -n "$target_base" ]]; then
+      install -m 0644 "$shim_src" "${usr_lib}/${target_base}"
+      ln -sfn "$target_base" "$dst"
+    else
+      rm -f -- "$dst"
+      install -m 0644 "$shim_src" "$dst"
+    fi
+    echo "experimental-headless-shims: installed ${soname} shim" >&2
+  done
+}
+
 # Zero-risk image slimming: remove known-unmapped Sangfor GUI/diagnostic tools,
 # trim gconv to common encodings, optionally prune explicitly requested non-core
-# plugins, remove unreferenced system libs outside the DT_NEEDED/dlopen allowlist,
-# and deduplicate merged-/usr /lib copies into relative symlinks.
+# plugins, optionally install headless replacement shims (before BFS so orphaned
+# GUI/graphics libraries cascade-prune), remove unreferenced system libs outside
+# the DT_NEEDED/dlopen allowlist, and deduplicate merged-/usr /lib copies into
+# relative symlinks.
 prune_unused_sangfor_files "$root"
 prune_gconv_modules "$root"
 if [[ -n "$experimental_prune_plugins" ]]; then
   prune_experimental_plugins "$root" "$experimental_prune_plugins"
+fi
+if [[ -n "$experimental_headless_shims" ]]; then
+  apply_headless_shims "$experimental_headless_shims"
 fi
 prune_unreferenced_system_libs "$root" "$supervisor"
 dedupe_merged_usr_libs "$root"
@@ -160,12 +229,20 @@ done
 mkdir -p "$blobs" "$(dirname "$output")"
 tar --numeric-owner -C "$root" -cf "$work/layer.tar" .
 diff_id="$(sha256sum "$work/layer.tar" | awk '{print $1}')"
-gzip -n -9 "$work/layer.tar"
-layer="$(sha256sum "$work/layer.tar.gz" | awk '{print $1}')"
-mv "$work/layer.tar.gz" "$blobs/$layer"
-python3 - "$layout" "$layer" "$diff_id" "$vpn" "$supervisor" <<'PY'
+if [[ "$compression" == zstd ]]; then
+  zstd -19 -T0 --rm "$work/layer.tar"
+  compressed_layer="$work/layer.tar.zst"
+  layer_media_kind='layer.v1.tar+zstd'
+else
+  gzip -n -9 "$work/layer.tar"
+  compressed_layer="$work/layer.tar.gz"
+  layer_media_kind='layer.v1.tar+gzip'
+fi
+layer="$(sha256sum "$compressed_layer" | awk '{print $1}')"
+mv "$compressed_layer" "$blobs/$layer"
+python3 - "$layout" "$layer" "$diff_id" "$vpn" "$supervisor" "$layer_media_kind" <<'PY'
 import hashlib, json, pathlib, sys
-layout, layer, diff_id, vpn, supervisor = sys.argv[1:]
+layout, layer, diff_id, vpn, supervisor, layer_media_kind = sys.argv[1:]
 layout = pathlib.Path(layout)
 blobs = layout / 'blobs/sha256'
 resources = vpn + '/resources'
@@ -193,13 +270,15 @@ config = blob('config.v1+json', {
                 'ATRUST_STATE_DIR=/root/.atrust-lite', 'ATRUST_AUTO_DETECT_IPTABLES=1',
                 'ATRUST_SOCKS_GATE_SELF_MANAGE=1', 'ATRUST_HELPER_REQUIRE_TOKEN=1',
                 'ATRUST_DNS_FACADE_SELF_REDIRECT=0', 'ATRUST_SOCKS_IO_TIMEOUT_SECONDS=660',
-                'ATRUST_AGENT_MALLOC_ARENA_MAX=2', 'ATRUST_LOG_TRIM_ENABLED=1',
+                'ATRUST_AGENT_MALLOC_ARENA_MAX=2', 'ATRUST_AGENT_MALLOC_MMAP_THRESHOLD=131072',
+                'ATRUST_AGENT_MALLOC_TRIM_THRESHOLD=131072', 'ATRUST_AGENT_MALLOC_TOP_PAD=65536',
+                'ATRUST_LOG_TRIM_ENABLED=1',
                 'ECHACK_NOWARN=1'],
         'Volumes': {'/root': {}, '/usr/share/sangfor/.aTrust': {}}
     }
 })
 manifest = blob('manifest.v1+json', {'schemaVersion': 2, 'mediaType': 'application/vnd.oci.image.manifest.v1+json',
-                                   'config': config, 'layers': [descriptor('layer.v1.tar+gzip', layer)]})
+                                   'config': config, 'layers': [descriptor(layer_media_kind, layer)]})
 (layout / 'oci-layout').write_text(json.dumps({'imageLayoutVersion': '1.0.0'}))
 (layout / 'index.json').write_text(json.dumps({'schemaVersion': 2, 'mediaType': 'application/vnd.oci.image.index.v1+json',
                                              'manifests': [{**manifest, 'platform': platform}]}))

@@ -77,9 +77,19 @@ $readme = Read-RepoText "README.md"
 $readmeZh = Read-RepoText "README.zh-CN.md"
 $design = Read-RepoText "docs\design.md"
 
+$experimentalDir = Join-Path $repoRoot "scripts\experimental"
+$experimentalText = ""
+if (Test-Path -LiteralPath $experimentalDir) {
+  $experimentalFiles = Get-ChildItem -LiteralPath $experimentalDir -Recurse -File | Sort-Object FullName
+  if ($experimentalFiles) {
+    $experimentalText = (@($experimentalFiles | ForEach-Object { Get-Content -Raw -Encoding UTF8 -LiteralPath $_.FullName })) -join "`n"
+  }
+}
+
 $publicText = @(
   $supervisor,
   $controlUi,
+  $experimentalText,
   $deploy,
   $doctor,
   $buildImagePs,
@@ -693,15 +703,24 @@ foreach ($needle in @('copy_xtables_plugins', '/usr/lib/x86_64-linux-gnu/xtables
   Assert-Contains $initRuntime $needle "initializer must stage xtables dependencies: $needle"
 }
 foreach ($needle in @('--from-root', '--atrust-deb', '--atrust-url', '--sha256', '--accept-upstream-license',
+  '--compression', 'zstd -19 -T0 --rm', 'layer.v1.tar+zstd', '--experimental-headless-shims', 'apply_headless_shims',
   '--experimental-prune-plugins', 'prune_unused_sangfor_files', 'prune_gconv_modules',
   'prune_unreferenced_system_libs', 'dedupe_merged_usr_libs', 'gzip -n -9',
   'copy_xtables_plugins', 'build-atrust-lite-supervisor.sh', 'copy_non_glibc_deps', 'libxt_mark.so', 'libxt_multiport.so',
   'chroot "$root" "$loader"', 'libaTrustSDK.so', 'libaTrustCore.so', 'aTrustAgent', 'aTrustXtunnel-64',
   'oci-layout', 'index.json', 'blobs/sha256', 'diff_ids', 'Entrypoint', 'WorkingDir', 'StopSignal', 'Volumes',
   'ATRUST_AUTO_DETECT_IPTABLES=1', 'ATRUST_SOCKS_GATE_SELF_MANAGE=1', 'ATRUST_HELPER_REQUIRE_TOKEN=1',
-  'ATRUST_DNS_FACADE_SELF_REDIRECT=0', 'ATRUST_SOCKS_IO_TIMEOUT_SECONDS=660')) {
+  'ATRUST_DNS_FACADE_SELF_REDIRECT=0', 'ATRUST_SOCKS_IO_TIMEOUT_SECONDS=660',
+  'ATRUST_AGENT_MALLOC_MMAP_THRESHOLD=131072', 'ATRUST_AGENT_MALLOC_TRIM_THRESHOLD=131072',
+  'ATRUST_AGENT_MALLOC_TOP_PAD=65536')) {
   Assert-Contains $buildOci $needle "OCI build invariant missing: $needle"
 }
+Assert-NotContains $buildOci 'ATRUST_XTUNNEL_NO_WATCHDOG' 'OCI build must leave ATRUST_XTUNNEL_NO_WATCHDOG opt-in'
+Assert-Before $buildOci 'apply_headless_shims "$experimental_headless_shims"' 'prune_unreferenced_system_libs "$root" "$supervisor"' 'headless shims must be applied before BFS library pruning'
+foreach ($needle in @('libaTrustEnvReportor.so', 'libaTrustEnvChecker.so', 'libeaio_stub.so', 'libAuthCore.a', 'engines-3', 'ossl-modules', 'has_bundled_openssl11')) {
+  Assert-Contains $initRuntime $needle "runtime slimming invariant missing: $needle"
+}
+Assert-NotContains $initRuntime '"libQt5*"' 'prune_unreferenced_system_libs must not blanket-allowlist libQt5*'
 Assert-NotContains $buildOci 'gzip -n -1' 'OCI build must use gzip -n -9 instead of -1'
 Assert-Before $buildOci 'rm -rf "$root/root"' 'tar --numeric-owner' 'scrub runtime state before packing'
 Assert-NotContains $buildOci 'docker build' 'OCI layout must not require Docker'
@@ -712,7 +731,9 @@ Assert-Before ($supervisor -replace '\s+', ' ') 'Ok(true) => { if !s.valid() { r
 Assert-NotContains $supervisor 'Command::new(&self.cfg.health_dns_query_bin)' 'DNS health must not invoke an external probe'
 foreach ($needle in @('ATRUST_HELPER_REQUIRE_TOKEN', 'ATRUST_DNS_FACADE_DOMAINS', 'ATRUST_DNS_FACADE_MAX_WORKERS',
   'ATRUST_DNS_FACADE_SELF_REDIRECT', 'query_dns_udp', 'ATRUST_SOCKS_GATE_SELF_MANAGE', 'SOCKS_GATE_OPEN',
-  'set_socks_gate(false)', 'socksGate', 'dnsFacade', 'ATRUST_XTUNNEL_GOMEMLIMIT', 'ATRUST_XTUNNEL_GOGC', 'SIGKILL')) {
+  'set_socks_gate(false)', 'socksGate', 'dnsFacade', 'ATRUST_XTUNNEL_GOMEMLIMIT', 'ATRUST_XTUNNEL_GOGC',
+  'ATRUST_XTUNNEL_NO_WATCHDOG', 'ATRUST_AGENT_MALLOC_MMAP_THRESHOLD', 'ATRUST_AGENT_MALLOC_TRIM_THRESHOLD',
+  'ATRUST_AGENT_MALLOC_TOP_PAD', 'SIGKILL')) {
   Assert-Contains $supervisor $needle "supervisor invariant missing: $needle"
 }
 foreach ($script in @($connectLite, $liveCheck, $requestSms, $submitSms, $disconnect)) {
@@ -736,6 +757,12 @@ foreach ($doc in @($readme, $design)) {
   Assert-Contains $doc 'build-oci-tar.sh' 'document OCI packaging'
   Assert-Contains $doc 'ATRUST_DNS_FACADE_DOMAINS' 'document opt-in embedded DNS'
   Assert-Contains $doc '--experimental-prune-plugins' 'document experimental plugin pruning'
+  Assert-Contains $doc '--compression' 'document OCI compression selector'
+  Assert-Contains $doc 'zstd' 'document zstd OCI layer compression'
+  Assert-Contains $doc '--experimental-headless-shims' 'document experimental headless shims'
+  Assert-Contains $doc 'libaTrustEnvReportor.so' 'document protected compliance plugin'
+  Assert-Contains $doc 'ATRUST_XTUNNEL_NO_WATCHDOG' 'document opt-in watchdog disable flag'
+  Assert-Contains $doc 'ATRUST_AGENT_MALLOC_MMAP_THRESHOLD' 'document agent malloc mmap threshold'
   Assert-Contains $doc '/metrics' 'document Prometheus metrics endpoint'
 }
 

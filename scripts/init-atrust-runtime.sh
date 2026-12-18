@@ -103,7 +103,8 @@ prune_unused_sangfor_files() {
     ConfigUpgrade \
     PkcsLogin \
     LogCollectionTool \
-    plugin-daemon; do
+    plugin-daemon \
+    libAuthCore.a; do
     rm -rf -- "${bin_dir}/${entry}"
   done
   find "${bin_dir}" -maxdepth 1 \( -type f -o -type l \) -name 'libtcmalloc.so*' -exec rm -f -- {} +
@@ -193,7 +194,7 @@ prune_experimental_plugins() {
       return 1
     }
     case "${name}" in
-      libaTrustCore.so|libaTrustAuth.so|libaTrustApplication.so|libaTrustStorage.so)
+      libaTrustCore.so|libaTrustAuth.so|libaTrustApplication.so|libaTrustStorage.so|libaTrustEnvReportor.so|libaTrustEnvChecker.so)
         echo "prune_experimental_plugins: refusing to remove core plugin: ${name}" >&2
         return 1
         ;;
@@ -201,13 +202,18 @@ prune_experimental_plugins() {
     target=""
     if [[ -f "${plugin_dir}/${name}" || -L "${plugin_dir}/${name}" ]]; then
       target="${plugin_dir}/${name}"
-    elif [[ "${name}" == "libApprovalSDK.so" && ( -f "${bin_dir}/${name}" || -L "${bin_dir}/${name}" ) ]]; then
+    elif [[ ( "${name}" == "libApprovalSDK.so" || "${name}" == "libeaio_stub.so" ) && ( -f "${bin_dir}/${name}" || -L "${bin_dir}/${name}" ) ]]; then
       target="${bin_dir}/${name}"
     fi
     if [[ -n "${target}" ]]; then
       rm -f -- "${target}"
       echo "experimental-prune-plugins: removed ${target#${root}}" >&2
       removed=$((removed + 1))
+      if [[ "${name}" == "libEAIOSDKWrapper.so" && ( -f "${bin_dir}/libeaio_stub.so" || -L "${bin_dir}/libeaio_stub.so" ) ]]; then
+        rm -f -- "${bin_dir}/libeaio_stub.so"
+        echo "experimental-prune-plugins: removed /usr/share/sangfor/aTrust/resources/bin/libeaio_stub.so (exclusive dep of libEAIOSDKWrapper.so)" >&2
+        removed=$((removed + 1))
+      fi
     else
       echo "experimental-prune-plugins: plugin not present, skipped: ${name}" >&2
     fi
@@ -226,35 +232,53 @@ import fnmatch
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 
 root = pathlib.Path(sys.argv[1]).resolve()
 supervisor_rel = sys.argv[2].lstrip("/")
 
-ALLOWLIST = (
-    "libssl*",
-    "libcrypto*",
+bundled_bin = root / "usr" / "share" / "sangfor" / "aTrust" / "resources" / "bin"
+has_bundled_openssl11 = (
+    (bundled_bin / "libssl.so.1.1").is_file()
+    and (bundled_bin / "libcrypto.so.1.1").is_file()
+)
+
+# Narrow glibc/zlib patterns avoid accidentally pinning unrelated libraries
+# such as libcrypto.so.3, libcurl.so.4, librtmp.so.1, libmvec.so.1, libmd4c.so.0,
+# or an unreferenced libzstd.so.1.5.7 copy. libQt5* is intentionally omitted so
+# BFS keeps only what DT_NEEDED actually requires (e.g. Core/Network/DBus when
+# a headless SingleApplication shim removes the Qt5Widgets dependency).
+ALLOWLIST = [
     "libnss_*",
-    "libresolv*",
-    "libgcc_s*",
-    "libz*",
+    "libresolv.so.*",
+    "libresolv-*.so",
+    "libgcc_s.so.*",
+    "libz.so.*",
     "libxt_*",
     "libip*t_*",
     "libebt_*",
     "libnftnl*",
     "libmnl*",
     "libxtables*",
-    "libpthread*",
-    "libdl*",
-    "librt*",
-    "libm*",
-    "libc*",
+    "libpthread.so.*",
+    "libpthread-*.so",
+    "libdl.so.*",
+    "libdl-*.so",
+    "librt.so.*",
+    "librt-*.so",
+    "libm.so.*",
+    "libm-*.so",
+    "libc.so.*",
+    "libc-*.so",
     "ld-linux*",
-    "libutil*",
+    "libutil.so.*",
+    "libutil-*.so",
     "libaTrust*",
-    "libQt5*",
-)
+]
+if not has_bundled_openssl11:
+    ALLOWLIST.extend(("libssl.so.*", "libcrypto.so.*"))
 
 PRUNABLE_DIRS = (
     root / "usr" / "lib" / "x86_64-linux-gnu",
@@ -343,7 +367,9 @@ def read_dynamic_batch(paths: list[pathlib.Path]) -> dict[pathlib.Path, tuple[li
 
 # Collect candidate prunable files (direct .so* entries in PRUNABLE_DIRS only).
 candidates: dict[pathlib.Path, pathlib.Path | None] = {}
-by_name: dict[str, list[pathlib.Path]] = collections.defaultdict(list)
+by_exact_name: dict[str, list[pathlib.Path]] = collections.defaultdict(list)
+by_soname: dict[str, list[pathlib.Path]] = collections.defaultdict(list)
+lookup_entries: set[pathlib.Path] = set()
 real_targets_to_scan: set[pathlib.Path] = set()
 
 for d in PRUNABLE_DIRS:
@@ -356,7 +382,7 @@ for d in PRUNABLE_DIRS:
             continue
         target = resolve_link_in_root(entry) if entry.is_symlink() else (entry if entry.is_file() else None)
         candidates[entry] = target
-        by_name[entry.name].append(entry)
+        by_exact_name[entry.name].append(entry)
         if target is not None:
             real_targets_to_scan.add(target)
 
@@ -370,7 +396,8 @@ for d in LOOKUP_DIRS:
         if not is_so_name(entry.name):
             continue
         target = resolve_link_in_root(entry) if entry.is_symlink() else (entry if entry.is_file() else None)
-        by_name[entry.name].append(entry)
+        lookup_entries.add(entry)
+        by_exact_name[entry.name].append(entry)
         if target is not None:
             real_targets_to_scan.add(target)
 
@@ -415,27 +442,22 @@ for rel in (
 all_scan = sorted(real_targets_to_scan | seeds)
 dyn_info = read_dynamic_batch(all_scan)
 
-# Add SONAME aliases for candidate & lookup entries.
+# Add SONAME aliases separately so exact filename/symlink matches take
+# precedence and unlinked sibling versions (e.g. libzstd.so.1.5.7 when
+# libzstd.so.1 -> libzstd.so.1.5.4) are not kept alive.
 for entry in list(candidates.keys()):
     target = candidates[entry]
     if target is not None and target in dyn_info:
         soname = dyn_info[target][1]
-        if soname and entry not in by_name[soname]:
-            by_name[soname].append(entry)
+        if soname and entry not in by_soname[soname]:
+            by_soname[soname].append(entry)
 
-for d in LOOKUP_DIRS:
-    if not d.is_dir() or d.is_symlink():
-        continue
-    for entry in d.iterdir():
-        if entry.is_dir() and not entry.is_symlink():
-            continue
-        if not is_so_name(entry.name):
-            continue
-        target = resolve_link_in_root(entry) if entry.is_symlink() else (entry if entry.is_file() else None)
-        if target is not None and target in dyn_info:
-            soname = dyn_info[target][1]
-            if soname and entry not in by_name[soname]:
-                by_name[soname].append(entry)
+for entry in sorted(lookup_entries):
+    target = resolve_link_in_root(entry) if entry.is_symlink() else (entry if entry.is_file() else None)
+    if target is not None and target in dyn_info:
+        soname = dyn_info[target][1]
+        if soname and entry not in by_soname[soname]:
+            by_soname[soname].append(entry)
 
 kept_entries: set[pathlib.Path] = set()
 visited_elfs: set[pathlib.Path] = set()
@@ -480,7 +502,12 @@ while queue:
     if not info:
         continue
     for dep in info[0]:
-        for match in by_name.get(dep, ()):
+        matches = by_exact_name.get(dep) or by_soname.get(dep) or ()
+        if has_bundled_openssl11 and dep in ("libssl.so.1.1", "libcrypto.so.1.1"):
+            shadowed = [m for m in matches if m in lookup_entries]
+            if shadowed:
+                matches = shadowed
+        for match in matches:
             keep_entry(match)
 
 removed_files = []
@@ -495,6 +522,23 @@ for entry in sorted(candidates.keys()):
         saved_bytes += size
     except OSError:
         continue
+
+keep_openssl3 = any(
+    e in kept_entries and (e.name.startswith("libcrypto.so.3") or e.name.startswith("libssl.so.3"))
+    for e in candidates
+)
+if has_bundled_openssl11 and not keep_openssl3:
+    for d in PRUNABLE_DIRS:
+        for subdir_name in ("engines-3", "ossl-modules"):
+            subdir = d / subdir_name
+            if not subdir.is_dir() or subdir.is_symlink():
+                continue
+            dir_bytes = sum(
+                f.stat().st_size for f in subdir.rglob("*") if f.is_file() and not f.is_symlink()
+            )
+            shutil.rmtree(subdir)
+            removed_files.append((dir_bytes, subdir_name))
+            saved_bytes += dir_bytes
 
 if removed_files:
     top = ", ".join(name for _, name in sorted(removed_files, reverse=True)[:12])

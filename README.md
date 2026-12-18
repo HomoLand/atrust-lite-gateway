@@ -258,11 +258,22 @@ sudo bash scripts/build-oci-tar.sh --from-root /opt/atrust-lite-host-root
 ```
 
 `build-oci-tar.sh` applies zero-risk slimming (removing known-unmapped GUI/tool
-binaries, trimming `gconv` modules, pruning unreferenced system libraries outside
-the `DT_NEEDED`/`dlopen` allowlist, and deduplicating merged-`/usr` copies) and
-packs the layer with `gzip -n -9`. To opt into removing non-core vendor plugins,
-pass `--experimental-prune-plugins <comma-separated-so-names>` (core plugins are
-always protected).
+binaries and `libAuthCore.a`, trimming `gconv` modules, pruning unreferenced
+system libraries outside the narrow `DT_NEEDED`/`dlopen` allowlist—allowing
+unused OpenSSL 3 libraries, `engines-3`, `ossl-modules`, and shadowed system
+`libcrypto.so.1.1` to be reclaimed when bundled OpenSSL 1.1 is present—and
+deduplicating merged-`/usr` copies) and packs the layer with `gzip -n -9` by
+default. Pass `--compression zstd` to compress with `zstd -19 -T0`
+(`application/vnd.oci.image.layer.v1.tar+zstd`, natively supported by PVE 9.1).
+
+To opt into removing non-core vendor plugins, pass
+`--experimental-prune-plugins <comma-separated-so-names>` (core plugins,
+including compliance plugins `libaTrustEnvReportor.so` and
+`libaTrustEnvChecker.so`, are always protected; pruning `libEAIOSDKWrapper.so`
+also removes its exclusive `libeaio_stub.so` dependency). To opt into replacing
+GUI/ICU/X11 libraries with local headless replacement `.so` shims before BFS
+pruning (so orphaned `libQt5Widgets`/`libQt5Gui`/`libGL*`/font libraries
+cascade-prune), pass `--experimental-headless-shims <dir>`.
 
 `--atrust-url <https-url>` can replace `--atrust-deb`. Import the local
 `dist/atrust-lite-oci.tar` (or `--output` path) with PVE 9.1 `pct create` as
@@ -274,8 +285,12 @@ runs as PID 1 without systemd or a sidecar. Provision the root-only
 `ATRUST_HELPER_REQUIRE_TOKEN=1` (empty token returns HTTP 401),
 `ATRUST_SOCKS_GATE_SELF_MANAGE=1` (container INPUT rule),
 `ATRUST_DNS_FACADE_SELF_REDIRECT=0`, `ATRUST_SOCKS_IO_TIMEOUT_SECONDS=660`,
-`ATRUST_AGENT_MALLOC_ARENA_MAX=2`, and `ATRUST_LOG_TRIM_ENABLED=1`. Restrict
-helper HTTP to a trusted management network.
+`ATRUST_AGENT_MALLOC_ARENA_MAX=2`, `ATRUST_AGENT_MALLOC_MMAP_THRESHOLD=131072`,
+`ATRUST_AGENT_MALLOC_TRIM_THRESHOLD=131072`, `ATRUST_AGENT_MALLOC_TOP_PAD=65536`,
+and `ATRUST_LOG_TRIM_ENABLED=1`. Optional `ATRUST_XTUNNEL_NO_WATCHDOG` stays off
+by default (opt-in only; lets the supervisor own tunnel health without spawning
+a redundant watchdog child, and should be re-verified after upstream upgrades).
+Restrict helper HTTP to a trusted management network.
 
 For operator commands use `-PveHost <ssh-host> -Ctid <id>` together, or set
 `ATRUST_LITE_PVE_HOST` and `ATRUST_LITE_PVE_CTID`. The SSH host needs Python 3

@@ -662,8 +662,19 @@ impl Supervisor {
         }
         let null = open_null();
         let mut cmd = Command::new(agent);
-        cmd.env("MALLOC_ARENA_MAX", &self.cfg.agent_arena)
-            .arg("--plugin")
+        if !self.cfg.agent_arena.is_empty() {
+            cmd.env("MALLOC_ARENA_MAX", &self.cfg.agent_arena);
+        }
+        if !self.cfg.agent_mmap_threshold.is_empty() {
+            cmd.env("MALLOC_MMAP_THRESHOLD_", &self.cfg.agent_mmap_threshold);
+        }
+        if !self.cfg.agent_trim_threshold.is_empty() {
+            cmd.env("MALLOC_TRIM_THRESHOLD_", &self.cfg.agent_trim_threshold);
+        }
+        if !self.cfg.agent_top_pad.is_empty() {
+            cmd.env("MALLOC_TOP_PAD_", &self.cfg.agent_top_pad);
+        }
+        cmd.arg("--plugin")
             .arg("plugins/aTrustCore")
             .arg("--enable-http")
             .arg("--enable-event-center")
@@ -726,6 +737,9 @@ impl Supervisor {
         }
         if !self.cfg.xtunnel_gogc.is_empty() {
             cmd.env("GOGC", &self.cfg.xtunnel_gogc);
+        }
+        if self.cfg.xtunnel_no_watchdog {
+            cmd.env("GO_DEBUG_MODE", "1");
         }
         cmd.stdin(null)
             .stdout(open_log("/root/.atrust-lite/xtunnel.log"))
