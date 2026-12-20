@@ -184,54 +184,175 @@ fn post(url: &str, token: &str, body: &str) -> Option<()> {
     }
 }
 
-// Bound both enumeration and deletion. Never follow links, truncate live logs,
-// or touch the SDK's SMS evidence during a pending challenge.
+#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
+const O_NOFOLLOW: i32 = 0o400000;
+
+extern "C" {
+    fn geteuid() -> u32;
+}
+
+fn is_shared_tmp_dir(path: &Path) -> bool {
+    matches!(path.to_str(), Some("/tmp" | "/var/tmp"))
+}
+
+struct TrimCandidate {
+    mtime: i64,
+    path: std::path::PathBuf,
+    logical: u64,
+    allocated: u64,
+    key: (u64, u64),
+    shared_tmp: bool,
+}
+
+// Bound enumeration, deletion, and in-place truncation. Never follow symlinks,
+// touch another user's files in /tmp, or alter SDK SMS evidence during a pending challenge.
 pub(super) fn trim_logs(cfg: &Config, pending: bool) {
-    let mut dirs = vec![Path::new(DEFAULT_CORE_AGENT_LOG).parent().unwrap()];
-    if let Some(dir) = Path::new(&cfg.sdk_api_log)
-        .parent()
-        .filter(|p| p.is_absolute() && p.parent().is_some())
-    {
-        if !dirs.contains(&dir) {
-            dirs.push(dir)
+    use std::path::PathBuf;
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut extra_files: Vec<PathBuf> = Vec::new();
+    let mut push_dir = |dir: PathBuf| {
+        if dir.is_absolute()
+            && dir.parent().is_some()
+            && !is_shared_tmp_dir(&dir)
+            && !dirs.contains(&dir)
+        {
+            dirs.push(dir);
+        }
+    };
+    if let Some(dir) = Path::new(DEFAULT_CORE_AGENT_LOG).parent() {
+        push_dir(dir.to_path_buf());
+    }
+    if let Some(dir) = Path::new(&cfg.helper_env_file).parent() {
+        push_dir(dir.to_path_buf());
+    }
+    let sdk_log = PathBuf::from(&cfg.sdk_api_log);
+    if let Some(dir) = sdk_log.parent() {
+        if is_shared_tmp_dir(dir) {
+            extra_files.push(sdk_log);
+        } else {
+            push_dir(dir.to_path_buf());
         }
     }
-    trim_dirs(cfg, pending, &dirs);
+    let home_logs = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from("/root"))
+        .join(".aTrust")
+        .join("logs");
+    push_dir(home_logs);
+    for fallback in ["/tmp/SdkApi.log", "/tmp/aTrustSDKApi.log"] {
+        let path = PathBuf::from(fallback);
+        if !extra_files.contains(&path) {
+            extra_files.push(path);
+        }
+    }
+    let dir_refs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+    let file_refs: Vec<&Path> = extra_files.iter().map(PathBuf::as_path).collect();
+    trim_paths(cfg, pending, &dir_refs, &file_refs);
 }
+
+#[cfg(test)]
 fn trim_dirs(cfg: &Config, pending: bool, dirs: &[&Path]) {
-    use std::os::unix::fs::MetadataExt;
+    trim_paths(cfg, pending, dirs, &[]);
+}
+
+fn trim_paths(cfg: &Config, pending: bool, dirs: &[&Path], extra_files: &[&Path]) {
+    use std::cmp::Reverse;
+    use std::collections::HashSet;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let euid = unsafe { geteuid() };
+    let mut seen = HashSet::new();
     let mut files = Vec::new();
-    let mut total = 0u64;
+    let mut total_logical = 0u64;
+    let mut total_alloc = 0u64;
+    let mut collect_file = |path: std::path::PathBuf, shared_tmp: bool| {
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            return;
+        };
+        if !name.contains(".log") {
+            return;
+        }
+        let Ok(meta) = path.symlink_metadata() else {
+            return;
+        };
+        if !meta.is_file() || meta.nlink() != 1 {
+            return;
+        }
+        if shared_tmp && meta.uid() != euid {
+            return;
+        }
+        let key = (meta.dev(), meta.ino());
+        if !seen.insert(key) {
+            return;
+        }
+        let logical = meta.len();
+        let allocated = meta.blocks().saturating_mul(512);
+        total_logical = total_logical.saturating_add(logical);
+        total_alloc = total_alloc.saturating_add(allocated);
+        if pending
+            && (path == Path::new(&cfg.sdk_api_log)
+                || matches!(
+                    name.as_str(),
+                    "SdkApi.log" | "aTrustSDKApi.log" | "core-agent.log"
+                ))
+        {
+            return;
+        }
+        files.push(TrimCandidate {
+            mtime: meta.mtime(),
+            path,
+            logical,
+            allocated,
+            key,
+            shared_tmp,
+        });
+    };
+
     for dir in dirs {
+        let mut subdirs = Vec::new();
         for entry in fs::read_dir(dir).into_iter().flatten().take(1024).flatten() {
             let path = entry.path();
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if !name.contains(".log") {
-                continue;
-            }
             let Ok(meta) = path.symlink_metadata() else {
                 continue;
             };
-            if !meta.is_file() || meta.nlink() != 1 {
-                continue;
+            if meta.is_dir() {
+                if subdirs.len() < 32 {
+                    subdirs.push(path);
+                }
+            } else if meta.is_file() {
+                collect_file(path, false);
             }
-            total = total.saturating_add(meta.len());
-            if pending
-                && (path == Path::new(&cfg.sdk_api_log)
-                    || matches!(&*name, "SdkApi.log" | "aTrustSDKApi.log" | "core-agent.log"))
+        }
+        for subdir in subdirs {
+            for entry in fs::read_dir(subdir)
+                .into_iter()
+                .flatten()
+                .take(1024)
+                .flatten()
             {
-                continue;
+                collect_file(entry.path(), false);
             }
-            files.push((meta.mtime(), path, meta.len(), (meta.dev(), meta.ino())));
         }
     }
+    for file in extra_files {
+        let shared_tmp = file.parent().is_some_and(is_shared_tmp_dir);
+        collect_file((*file).to_path_buf(), shared_tmp);
+    }
+
     let single = cfg.trim_file_mb.saturating_mul(1 << 20);
     let limit = cfg.trim_total_mb.saturating_mul(1 << 20);
-    if total <= limit && files.iter().all(|f| f.2 <= single) {
+    if total_logical <= limit
+        && total_alloc <= limit
+        && files
+            .iter()
+            .all(|f| f.logical <= single && f.allocated <= single)
+    {
         return;
     }
-    let mut open = std::collections::HashSet::new();
+
+    let mut open = HashSet::new();
     let Ok(proc) = fs::read_dir("/proc") else {
         return;
     };
@@ -259,21 +380,66 @@ fn trim_dirs(cfg: &Config, pending: bool, dirs: &[&Path]) {
             }
         }
     }
-    files.sort_by_key(|f| (f.2 <= single, f.0));
+
+    // Pass 1: remove closed rotated/stale logs first.
+    let (mut open_files, mut closed_files): (Vec<_>, Vec<_>) =
+        files.into_iter().partition(|f| open.contains(&f.key));
+    closed_files.sort_by_key(|f| (f.logical <= single && f.allocated <= single, f.mtime));
     let mut removed = 0;
-    for (_, path, size, key) in files {
-        if removed >= 32 || (size <= single && total <= limit) {
+    for f in closed_files {
+        if removed >= 32
+            || (f.logical <= single
+                && f.allocated <= single
+                && total_logical <= limit
+                && total_alloc <= limit)
+        {
             break;
         }
-        if open.contains(&key) {
-            continue;
-        }
-        let Ok(meta) = path.symlink_metadata() else {
+        let Ok(meta) = f.path.symlink_metadata() else {
             continue;
         };
-        if (meta.dev(), meta.ino()) == key && meta.len() == size && fs::remove_file(path).is_ok() {
-            total = total.saturating_sub(size);
+        if (meta.dev(), meta.ino()) == f.key
+            && meta.len() == f.logical
+            && (!f.shared_tmp || meta.uid() == euid)
+            && fs::remove_file(&f.path).is_ok()
+        {
+            total_logical = total_logical.saturating_sub(f.logical);
+            total_alloc = total_alloc.saturating_sub(f.allocated);
             removed += 1;
+        }
+    }
+
+    // Pass 2: truncate live open logs in-place based on real allocated blocks so
+    // growing tmpfs/disk logs stay bounded without breaking open file descriptors
+    // or spin-truncating sparse files written without O_APPEND.
+    open_files.retain(|f| f.allocated > 0);
+    open_files.sort_by_key(|f| (f.allocated <= single, Reverse(f.allocated), f.mtime));
+    let mut truncated = 0;
+    for f in open_files {
+        if truncated >= 32 || (f.allocated <= single && total_alloc <= limit) {
+            break;
+        }
+        let Ok(file) = OpenOptions::new()
+            .write(true)
+            .custom_flags(O_NOFOLLOW)
+            .open(&f.path)
+        else {
+            continue;
+        };
+        let Ok(meta) = file.metadata() else {
+            continue;
+        };
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || (meta.dev(), meta.ino()) != f.key
+            || (f.shared_tmp && meta.uid() != euid)
+        {
+            continue;
+        }
+        if file.set_len(0).is_ok() {
+            total_alloc = total_alloc.saturating_sub(f.allocated);
+            total_logical = total_logical.saturating_sub(f.logical);
+            truncated += 1;
         }
     }
 }
@@ -344,5 +510,77 @@ mod tests {
         }
         drop(held);
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn nested_open_logs_truncate_in_place_and_skip_symlinks() {
+        use std::os::unix::fs::symlink;
+        let mut cfg = test_config();
+        cfg.trim_file_mb = 1;
+        cfg.trim_total_mb = 2;
+        let base = env::temp_dir().join(format!("atrust-trim-nested-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir = base.join("logs");
+        let xtunnel = dir.join("xtunnel");
+        let outside = base.join("outside");
+        fs::create_dir_all(&xtunnel).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let payload = vec![b'x'; (1 << 20) + 4096];
+        let small = vec![b'y'; 800 << 10];
+        let nested_open = xtunnel.join("tcpAccess.log");
+        let nested_closed = xtunnel.join("rotated.1.log");
+        let root_open_a = dir.join("aTrustCore.log");
+        let root_open_b = dir.join("aTrustHttpServer.log");
+        let root_open_c = dir.join("aTrustError.log");
+        let protected_open = dir.join("core-agent.log");
+        let outside_file = outside.join("keep.log");
+
+        fs::write(&nested_open, &payload).unwrap();
+        fs::write(&nested_closed, &payload).unwrap();
+        fs::write(&root_open_a, &small).unwrap();
+        fs::write(&root_open_b, &small).unwrap();
+        fs::write(&root_open_c, &small).unwrap();
+        fs::write(&protected_open, &payload).unwrap();
+        fs::write(&outside_file, &payload).unwrap();
+        symlink(&outside, dir.join("linked_dir")).unwrap();
+        symlink(&outside_file, dir.join("linked.log")).unwrap();
+
+        let mut held_nested = OpenOptions::new().append(true).open(&nested_open).unwrap();
+        let held_a = OpenOptions::new().append(true).open(&root_open_a).unwrap();
+        let held_b = OpenOptions::new().append(true).open(&root_open_b).unwrap();
+        let held_c = OpenOptions::new().append(true).open(&root_open_c).unwrap();
+        let held_protected = OpenOptions::new()
+            .append(true)
+            .open(&protected_open)
+            .unwrap();
+
+        // While SMS is pending, core-agent.log must not be truncated even with real bytes.
+        trim_dirs(&cfg, true, &[&dir]);
+        if fs::read_dir("/proc/1/fd").is_ok() {
+            assert!(!nested_closed.exists());
+            assert!(nested_open.exists());
+            assert_eq!(fs::metadata(&nested_open).unwrap().len(), 0);
+            assert_eq!(fs::metadata(&protected_open).unwrap().len(), payload.len() as u64);
+            assert_eq!(fs::metadata(&outside_file).unwrap().len(), payload.len() as u64);
+            // Live writer can continue appending after in-place truncation.
+            held_nested.write_all(b"after-trim\n").unwrap();
+            assert_eq!(fs::metadata(&nested_open).unwrap().len(), 11);
+        }
+
+        // Once SMS is no longer pending, core-agent.log (> single) is truncated in-place too,
+        // and total across the three 800 KiB open files drops within the 2 MiB budget.
+        trim_dirs(&cfg, false, &[&dir]);
+        if fs::read_dir("/proc/1/fd").is_ok() {
+            assert_eq!(fs::metadata(&protected_open).unwrap().len(), 0);
+            let remaining: u64 = [&root_open_a, &root_open_b, &root_open_c]
+                .iter()
+                .map(|p| fs::metadata(p).unwrap().len())
+                .sum();
+            assert!(remaining <= 2 << 20, "remaining open logs exceeded 2 MiB: {remaining}");
+            assert_eq!(fs::metadata(&outside_file).unwrap().len(), payload.len() as u64);
+        }
+
+        drop((held_nested, held_a, held_b, held_c, held_protected));
+        fs::remove_dir_all(base).unwrap();
     }
 }

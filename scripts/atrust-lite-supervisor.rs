@@ -1227,7 +1227,7 @@ impl Supervisor {
         StatusSnapshot::from_supervisor(self)
     }
     fn trim_logs_if_needed(&mut self) {
-        if self.cfg.trim_enabled && self.last_trim.elapsed().as_secs() >= 300 {
+        if self.cfg.trim_enabled && self.last_trim.elapsed().as_secs() >= 120 {
             self.last_trim = Instant::now();
             metrics::trim_logs(&self.cfg, self.pending_sms());
         }
