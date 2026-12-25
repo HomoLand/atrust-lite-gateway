@@ -44,7 +44,10 @@ echo "$iptables_type" >/etc/iptables-type
 for exec in \
   /usr/sbin/iptables /usr/sbin/iptables-legacy /usr/sbin/iptables-nft \
   /usr/sbin/iptables-save /usr/sbin/iptables-legacy-save /usr/sbin/iptables-nft-save \
-  /usr/sbin/iptables-restore /usr/sbin/iptables-legacy-restore /usr/sbin/iptables-nft-restore; do
+  /usr/sbin/iptables-restore /usr/sbin/iptables-legacy-restore /usr/sbin/iptables-nft-restore \
+  /usr/sbin/ip6tables /usr/sbin/ip6tables-legacy /usr/sbin/ip6tables-nft \
+  /usr/sbin/ip6tables-save /usr/sbin/ip6tables-legacy-save /usr/sbin/ip6tables-nft-save \
+  /usr/sbin/ip6tables-restore /usr/sbin/ip6tables-legacy-restore /usr/sbin/ip6tables-nft-restore; do
   ln -sf /usr/sbin/xtables-echook-multi "$exec"
 done
 echo "export ECHACK_NOWARN=1"
@@ -64,6 +67,11 @@ fi
 case "$name" in
   iptables|iptables-legacy|iptables-nft)
     [ "$*" = "-t filter -A SANGFOR_VIRTUAL -j DROP" ] && exit 0
+    case "$*" in
+      "-t filter -A OUTPUT -j ATRUST_BLOCK_DNS"|"-A OUTPUT -j ATRUST_BLOCK_DNS")
+        "$xtables_multi" iptables -t filter -C OUTPUT -j ATRUST_BLOCK_DNS >/dev/null 2>&1 && exit 0
+        ;;
+    esac
     subcommand=iptables
     ;;
   iptables-save|iptables-nft-save|iptables-legacy-save)
@@ -72,6 +80,15 @@ case "$name" in
   iptables-restore|iptables-nft-restore|iptables-legacy-restore)
     sed -E 's/ -j DNAT --to-destination 127\.0\.0\.1:4440$/ -j REDIRECT --to-ports 4440/' | "$xtables_multi" iptables-restore "$@"
     exit $?
+    ;;
+  ip6tables|ip6tables-legacy|ip6tables-nft)
+    subcommand=ip6tables
+    ;;
+  ip6tables-save|ip6tables-nft-save|ip6tables-legacy-save)
+    subcommand=ip6tables-save
+    ;;
+  ip6tables-restore|ip6tables-nft-restore|ip6tables-legacy-restore)
+    subcommand=ip6tables-restore
     ;;
   *)
     echo "unknown xtables hook subcommand: $name" >&2
@@ -86,7 +103,10 @@ EOF
   for exec_path in \
     /usr/sbin/iptables /usr/sbin/iptables-legacy /usr/sbin/iptables-nft \
     /usr/sbin/iptables-save /usr/sbin/iptables-legacy-save /usr/sbin/iptables-nft-save \
-    /usr/sbin/iptables-restore /usr/sbin/iptables-legacy-restore /usr/sbin/iptables-nft-restore; do
+    /usr/sbin/iptables-restore /usr/sbin/iptables-legacy-restore /usr/sbin/iptables-nft-restore \
+    /usr/sbin/ip6tables /usr/sbin/ip6tables-legacy /usr/sbin/ip6tables-nft \
+    /usr/sbin/ip6tables-save /usr/sbin/ip6tables-legacy-save /usr/sbin/ip6tables-nft-save \
+    /usr/sbin/ip6tables-restore /usr/sbin/ip6tables-legacy-restore /usr/sbin/ip6tables-nft-restore; do
     ln -sf /usr/sbin/xtables-echook-multi "${root}${exec_path}"
   done
 }
@@ -1058,16 +1078,6 @@ EOF
 chmod 0755 "${OUTPUT_ROOT}/usr/sbin/sysctl-hook"
 
 ln -sf /usr/sbin/sysctl-hook "${OUTPUT_ROOT}/usr/sbin/sysctl"
-for exec in \
-  /usr/sbin/ip6tables /usr/sbin/ip6tables-legacy /usr/sbin/ip6tables-save \
-  /usr/sbin/ip6tables-legacy-save /usr/sbin/ip6tables-restore \
-  /usr/sbin/ip6tables-legacy-restore; do
-  ln -sf /usr/sbin/xtables-legacy-multi "${OUTPUT_ROOT}${exec}"
-done
-for exec in \
-  /usr/sbin/ip6tables-nft /usr/sbin/ip6tables-nft-save /usr/sbin/ip6tables-nft-restore; do
-  ln -sf /usr/sbin/xtables-nft-multi "${OUTPUT_ROOT}${exec}"
-done
 
 find "${OUTPUT_ROOT}/usr/share/sangfor/aTrust" -type d -name app -prune -exec rm -rf {} + 2>/dev/null || true
 find "${OUTPUT_ROOT}/usr/share/sangfor/aTrust" -type d -name shell -prune -exec rm -rf {} + 2>/dev/null || true

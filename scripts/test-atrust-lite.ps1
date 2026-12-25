@@ -285,6 +285,12 @@ Assert-Contains $initRuntime "resources/shell" `
   "initializer must prune GUI shell resources"
 Assert-Contains $initRuntime "xtables-echook-multi" `
   "initializer must create iptables hook glue"
+Assert-Contains $initRuntime "ip6tables|ip6tables-legacy|ip6tables-nft)" `
+  "iptables hook must route ip6tables commands through the detected xtables backend"
+Assert-Contains $initRuntime 'iptables -t filter -C OUTPUT -j ATRUST_BLOCK_DNS' `
+  "iptables hook must make ATRUST_BLOCK_DNS OUTPUT appends idempotent"
+Assert-NotContains $initRuntime 'ln -sf /usr/sbin/xtables-legacy-multi "${OUTPUT_ROOT}${exec}"' `
+  "initializer must not overwrite ip6tables hooks back to xtables-legacy-multi"
 Assert-Contains $initRuntime "sysctl-hook" `
   "initializer must create sysctl hook glue"
 Assert-Contains $initRuntime "--skip-dependency-check" `

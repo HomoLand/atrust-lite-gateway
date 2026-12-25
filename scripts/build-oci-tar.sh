@@ -238,7 +238,7 @@ leaked_state="$(find "$root" \( -type f \( -name 'helper.env' -o -name 'helper.e
 
 chroot "$root" /bin/sh -ec '
   test -x "$1/aTrustAgent" && test -x "$1/aTrustXtunnel-64" && test -x "$2" || exit 1
-  test -x /usr/local/bin/detect-iptables.sh && test -x /usr/sbin/iptables || exit 1
+  test -x /usr/local/bin/detect-iptables.sh && test -x /usr/sbin/iptables && test -x /usr/sbin/ip6tables && test -x /usr/sbin/ip6tables-legacy || exit 1
   test -x /usr/sbin/xtables-nft-multi || test -x /usr/sbin/xtables-legacy-multi || exit 1
   /bin/sh -n /usr/local/bin/detect-iptables.sh /usr/sbin/xtables-echook-multi || exit 1
   test -f /usr/lib/x86_64-linux-gnu/xtables/libxt_mark.so || test -f /usr/lib/xtables/libxt_mark.so
